@@ -36,7 +36,8 @@ def load_catalog(source: str | Path | BinaryIO, filename: str = "") -> pd.DataFr
     if suffix == ".csv":
         df = pd.read_csv(source, dtype=str)
     else:
-        df = pd.read_excel(source, engine="openpyxl", dtype=str)
+        engine = "xlrd" if suffix == ".xls" else "openpyxl"
+        df = pd.read_excel(source, engine=engine, dtype=str)
     df = _normalize_columns(df)
 
     missing = [c for c in EXPECTED_COLUMNS if c not in df.columns]
@@ -76,18 +77,25 @@ def save_catalog(df: pd.DataFrame, path: Path | None = None) -> Path:
 
 
 def add_catalog_record(
-    df: pd.DataFrame | None, supplier: str, commodity: str, shipper: str
+    df: pd.DataFrame | None, supplier: str, commodity: str, shipper: str = ""
 ) -> pd.DataFrame:
-    """Add one canonical mapping and remove exact duplicates."""
-    values = [supplier.strip(), commodity.strip(), shipper.strip()]
-    if not all(values):
-        raise ValueError("Supplier, Commodity y Shipper son obligatorios.")
+    """Add one canonical mapping and remove exact duplicates.
+
+    Shipper is optional; Supplier and Commodity are required.
+    """
+    supplier_value = supplier.strip()
+    commodity_value = commodity.strip()
+    shipper_value = (shipper or "").strip()
+    if not supplier_value or not commodity_value:
+        raise ValueError("Supplier y Commodity son obligatorios.")
     current = (
         df.copy()
         if df is not None
         else pd.DataFrame(columns=list(EXPECTED_COLUMNS))
     )
-    new_row = pd.DataFrame([dict(zip(EXPECTED_COLUMNS, values))])
+    new_row = pd.DataFrame(
+        [dict(zip(EXPECTED_COLUMNS, [supplier_value, commodity_value, shipper_value]))]
+    )
     return pd.concat([current, new_row], ignore_index=True).drop_duplicates().reset_index(drop=True)
 
 
@@ -140,4 +148,13 @@ def commodities_for_supplier(df: pd.DataFrame, supplier: str) -> list[str]:
 
 def shippers_for_supplier(df: pd.DataFrame, supplier: str) -> list[str]:
     mask = df["Supplier"].str.casefold() == supplier.casefold()
+    return sorted({s for s in df.loc[mask, "Shipper"].tolist() if s})
+
+
+def shippers_for_supplier_commodity(
+    df: pd.DataFrame, supplier: str, commodity: str
+) -> list[str]:
+    mask = (df["Supplier"].str.casefold() == supplier.casefold()) & (
+        df["Commodity"].str.casefold() == commodity.casefold()
+    )
     return sorted({s for s in df.loc[mask, "Shipper"].tolist() if s})
