@@ -36,6 +36,9 @@ RESULT_COLUMNS = [
     "_Quantity Options",
     "_Quantity Choice Required",
     "_Shipper Choice Required",
+    "_Invalid BOL",
+    "_Row ID",
+    "_Match Fingerprint",
     "_Upload Order",
 ]
 
@@ -45,6 +48,9 @@ INTERNAL_COLUMNS = [
     "_Quantity Options",
     "_Quantity Choice Required",
     "_Shipper Choice Required",
+    "_Invalid BOL",
+    "_Row ID",
+    "_Match Fingerprint",
     "_Upload Order",
 ]
 
@@ -56,6 +62,31 @@ DEP_RAILCAR = "railcar"
 DEP_DUPLICATE = "duplicate"
 DEP_BOL_MISSING = "bol_missing"
 DEP_SHIPPER_CHOICE = "shipper_choice"
+
+
+def blank_result_row(
+    source_file: str = "", upload_order: int = 0, row_id: str = ""
+) -> dict[str, Any]:
+    """Create a complete pending New BOL row for manual guided entry."""
+    row: dict[str, Any] = {column: "" for column in RESULT_COLUMNS}
+    row.update(
+        {
+            "Tracking Status": "New",
+            "Match Status": "unmatched",
+            "Source File": source_file,
+            "_BOL Options": "[]",
+            "_BOL Choice Required": False,
+            "_Quantity Options": "[]",
+            "_Quantity Choice Required": False,
+            "_Shipper Choice Required": False,
+            "_Invalid BOL": False,
+            "_Row ID": row_id,
+            "_Match Fingerprint": "",
+            "_Upload Order": upload_order,
+        }
+    )
+    return row
+
 
 SYSTEM_PROMPT = """You are an expert at reading railroad Bill of Lading (BOL) documents.
 Extract EVERY distinct BOL / railcar shipment found in the document text.
@@ -71,6 +102,9 @@ Rules:
    Prefer the LB net value when available; otherwise use GAL. Do not include the unit
    in shipped_qty_net. Never return gross weight. If neither LB nor GAL is found,
    retain any available net amount and explain that neither preferred unit was found.
+   Typical NET LB is 10000–250000; typical NET GAL is 20000–29000.
+   Printed US amounts look like 178,000.00 or 21450.00 — the .00 (or ,00) is cents,
+   never extra thousands digits.
 5. Read every value associated with labels such as "Seal No:", including values
    that PDF text extraction places immediately before the label.
 6. If no confident catalog match exists, keep the raw PDF value and set match_status to "unmatched".
@@ -111,6 +145,8 @@ Rules:
     When one BOL number covers multiple railcars, repeat that complete candidate
     for every affected railcar. When each railcar has its own number, associate
     only the correct candidate with each railcar.
+    When a document labels two references as "Shipment / order", return them as
+    TWO candidates (SHIPMENT NUMBER and ORDER NUMBER), never joined with "/".
 13. Return quantity_candidates with EVERY plausible NET quantity for the shipment.
     Include both LB and GAL values when printed. Never include gross/tare values.
 """
@@ -120,14 +156,29 @@ PREFERRED_UNIT_PATTERN = re.compile(
     r"\b(LB|LBS|POUNDS?|GAL|GALS|GALLONS?)\b", re.IGNORECASE
 )
 _QUANTITY_NUMBER_PATTERN = re.compile(r"[-+]?\d[\d.,]*")
+# Typical railcar NET amounts. Used only to disambiguate separators, not to reject values.
+_LB_QTY_RANGE = (10_000, 250_000)
+_GAL_QTY_RANGE = (20_000, 29_000)
 
 
-def _normalize_seals(value: Any) -> str:
+def normalize_seal_numbers(value: Any) -> str:
+    """Canonicalize seals as comma-space tokens while preserving hyphen ranges."""
     if value is None:
         return ""
     if isinstance(value, list):
-        return ",".join(str(v).strip() for v in value if str(v).strip())
-    return str(value).strip()
+        value = ",".join(str(v).strip() for v in value if str(v).strip())
+    text = re.sub(r"\s*-\s*", "-", str(value).strip())
+    parts = re.split(r"[,;\n\r\s]+", text)
+    normalized: list[str] = []
+    for part in parts:
+        token = part.strip().strip(",;")
+        if token and token not in normalized:
+            normalized.append(token)
+    return ", ".join(normalized)
+
+
+def _normalize_seals(value: Any) -> str:
+    return normalize_seal_numbers(value)
 
 
 def _railcar_candidates(text: str) -> list[tuple[str, str]]:
@@ -137,6 +188,40 @@ def _railcar_candidates(text: str) -> list[tuple[str, str]]:
         if candidate not in candidates:
             candidates.append(candidate)
     return candidates
+
+
+def normalize_railcar_fields(car_id: object, car_number: object) -> tuple[str, str]:
+    """Normalize typed railcar values; accept GATX718540 pasted in either field."""
+    raw_id = str(car_id or "").strip().upper()
+    raw_num = str(car_number or "").strip()
+    compact = re.sub(r"[\s-]+", "", f"{raw_id}{raw_num}")
+    match = RAILCAR_PATTERN.search(compact) or RAILCAR_PATTERN.search(
+        f"{raw_id} {raw_num}"
+    )
+    if match:
+        return match.group(1).upper(), match.group(2)
+    clean_id = re.sub(r"[^A-Za-z]", "", raw_id).upper()
+    clean_num = re.sub(r"\D", "", raw_num)
+    return clean_id, clean_num
+
+
+def railcar_fields_valid(car_id: object, car_number: object) -> bool:
+    car_id_text = str(car_id or "").strip()
+    car_number_text = str(car_number or "").strip()
+    return (
+        len(car_id_text) == 4
+        and car_id_text.isalpha()
+        and car_number_text.isdigit()
+        and 1 <= len(car_number_text) <= 6
+    )
+
+
+def clear_invalid_railcar_note(notes: object) -> str:
+    return re.sub(
+        r"\s*Invalid or missing railcar ID/number\.\s*",
+        " ",
+        str(notes or ""),
+    ).strip()
 
 
 def _normalize_railcar(item: dict[str, Any], pdf_text: str) -> None:
@@ -160,11 +245,145 @@ def _normalize_railcar(item: dict[str, Any], pdf_text: str) -> None:
         ).strip()
 
 
-def _parse_quantity_number(raw: str) -> int | None:
+def _canonical_qty_unit(text: str) -> str | None:
+    match = PREFERRED_UNIT_PATTERN.search(str(text or ""))
+    if not match:
+        return None
+    token = match.group(1).upper()
+    return "LB" if token.startswith(("LB", "POUND")) else "GAL"
+
+
+def _qty_in_range(value: int, unit: str | None) -> bool:
+    amount = abs(value)
+    if unit == "GAL":
+        low, high = _GAL_QTY_RANGE
+        return low <= amount <= high
+    if unit == "LB":
+        low, high = _LB_QTY_RANGE
+        return low <= amount <= high
+    lb_low, lb_high = _LB_QTY_RANGE
+    gal_low, gal_high = _GAL_QTY_RANGE
+    return lb_low <= amount <= lb_high or gal_low <= amount <= gal_high
+
+
+def _int_from_digits(text: str) -> int | None:
+    digits = re.sub(r"\D", "", text)
+    if not digits:
+        return None
+    return int(digits)
+
+
+def _parse_thousands_integer(token: str) -> int | None:
+    """Parse a number that has no decimal part (optional thousands separators)."""
+    token = str(token or "").strip()
+    if not token or not re.search(r"\d", token):
+        return None
+    if "," in token and "." in token:
+        return _int_from_digits(token)
+    sep = "," if "," in token else "." if "." in token else None
+    if sep is None:
+        return _int_from_digits(token)
+    parts = token.split(sep)
+    if not parts or not all(part.isdigit() for part in parts):
+        return _int_from_digits(token)
+    if all(len(part) == 3 for part in parts[1:]):
+        return int("".join(parts))
+    return None
+
+
+def _add_qty_candidate(
+    candidates: list[tuple[int, str]], value: int | None, kind: str
+) -> None:
+    if value is None:
+        return
+    item = (value, kind)
+    if item not in candidates:
+        candidates.append(item)
+
+
+def _add_integer_left(
+    candidates: list[tuple[int, str]], left: str, clean_kind: str
+) -> None:
+    """Parse the integer side after stripping a decimal/cents suffix.
+
+    Do not concatenate a leftover 1-2 digit group (that is the .00 → ,00 bug).
+    Repair OCR like 178,00 into 178000 when it looks like a broken thousands group.
+    """
+    thousands = _parse_thousands_integer(left)
+    if thousands is not None:
+        _add_qty_candidate(candidates, thousands, clean_kind)
+        return
+    parts = [part for part in re.split(r"[.,]", left) if part != ""]
+    if (
+        len(parts) == 2
+        and all(part.isdigit() for part in parts)
+        and 1 <= len(parts[0]) <= 3
+        and parts[0][0] != "0"
+        and 1 <= len(parts[1]) <= 2
+    ):
+        _add_qty_candidate(
+            candidates, int(parts[0] + parts[1].ljust(3, "0")), "padded"
+        )
+        return
+    if len(parts) == 1 and parts[0].isdigit():
+        _add_qty_candidate(candidates, int(parts[0]), clean_kind)
+
+
+def _quantity_interpretations(token: str) -> list[tuple[int, str]]:
+    """Return (integer, kind) readings of a numeric token.
+
+    kind ranks how the value was produced so .00/,00 cents beat concatenating
+    those digits as extra thousands.
+    """
+    candidates: list[tuple[int, str]] = []
+    if not token:
+        return candidates
+
+    # Trailing 1-2 digits are cents: 178000.00, 178,000.00, 178,000,00, 21.450,00
+    cents = re.match(r"^(.+)[.,](\d{1,2})$", token)
+    if cents:
+        left = cents.group(1)
+        _add_integer_left(candidates, left, "cents")
+        last = cents.group(2)
+        if left.isdigit() and 1 <= len(left) <= 3 and left[0] != "0":
+            _add_qty_candidate(candidates, int(left + last.ljust(3, "0")), "padded")
+
+    # Trailing 3-digit group: thousands (178.000) or 3 decimal places (24645.000)
+    grouped = re.match(r"^(.+)[.,](\d{3})$", token)
+    if grouped:
+        left = grouped.group(1)
+        _add_integer_left(candidates, left, "decimal3")
+        if left.isdigit() and left[0] != "0":
+            _add_qty_candidate(
+                candidates, int(left + grouped.group(2)), "thousands"
+            )
+
+    thousands = _parse_thousands_integer(token)
+    if thousands is not None:
+        _add_qty_candidate(candidates, thousands, "thousands")
+
+    # Last resort: every digit, including a concatenated .00 → used only if
+    # nothing plausible lands in the typical LB/GAL range.
+    _add_qty_candidate(candidates, _int_from_digits(token), "joined")
+    return candidates
+
+
+_KIND_RANK = {
+    "cents": 0,
+    "thousands": 1,
+    "padded": 2,
+    "decimal3": 3,
+    "joined": 9,
+}
+
+
+def _parse_quantity_number(raw: str, unit: str | None = None) -> int | None:
     """Parse a quantity string to a truncated integer (no rounding)."""
     text = str(raw or "").strip()
     if not text:
         return None
+    if unit is None:
+        unit = _canonical_qty_unit(text)
     # Drop unit tokens before parsing.
     text = PREFERRED_UNIT_PATTERN.sub(" ", text)
     text = text.strip()
@@ -177,40 +396,22 @@ def _parse_quantity_number(raw: str) -> int | None:
     sign = -1 if token.startswith("-") else 1
     token = token.lstrip("+-")
 
-    if "," in token and "." in token:
-        # Rightmost separator is the decimal point.
-        if token.rfind(".") > token.rfind(","):
-            integer_part = token.rsplit(".", 1)[0].replace(",", "")
-        else:
-            integer_part = token.rsplit(",", 1)[0].replace(".", "")
-    elif "," in token:
-        parts = token.split(",")
-        if len(parts) > 1 and all(len(p) == 3 for p in parts[1:]) and parts[0].isdigit():
-            integer_part = "".join(parts)
-        elif len(parts) == 2 and 1 <= len(parts[1]) <= 2:
-            integer_part = parts[0]
-        else:
-            integer_part = "".join(parts)
-    elif "." in token:
-        parts = token.split(".")
-        if len(parts) > 1 and all(len(p) == 3 for p in parts[1:]) and parts[0].isdigit():
-            integer_part = "".join(parts)
-        elif len(parts) == 2 and 1 <= len(parts[1]) <= 2:
-            integer_part = parts[0]
-        else:
-            # Decimal with 3+ fractional digits, or mixed — truncate at first "."
-            integer_part = parts[0]
-    else:
-        integer_part = token
-
-    digits = re.sub(r"\D", "", integer_part)
-    if not digits:
+    candidates = _quantity_interpretations(token)
+    if not candidates:
         return None
-    return sign * int(digits)
+
+    def _score(item: tuple[int, str]) -> tuple[int, int, int]:
+        value, kind = item
+        in_range = 0 if _qty_in_range(value, unit) else 1
+        typical = 0 if _qty_in_range(value, None) else 1
+        return (in_range, _KIND_RANK.get(kind, 5), typical)
+
+    value, _kind = min(candidates, key=_score)
+    return sign * value
 
 
-def normalize_quantity_value(raw: object) -> str:
-    parsed = _parse_quantity_number(str(raw or ""))
+def normalize_quantity_value(raw: object, unit: str | None = None) -> str:
+    parsed = _parse_quantity_number(str(raw or ""), unit=unit)
     return f"{parsed:,}" if parsed is not None else ""
 
 
@@ -229,7 +430,8 @@ def _normalize_quantity(item: dict[str, Any], pdf_text: str) -> None:
             if source_match:
                 unit_match = source_match
 
-    parsed = _parse_quantity_number(quantity)
+    unit = _canonical_qty_unit(unit_match.group(0)) if unit_match else None
+    parsed = _parse_quantity_number(quantity, unit=unit)
     if parsed is not None:
         item["shipped_qty_net"] = f"{parsed:,}"
     else:
@@ -246,12 +448,11 @@ def _normalize_quantity(item: dict[str, Any], pdf_text: str) -> None:
 
 
 def _quantity_candidate(value: object, unit: object, label: object = "") -> dict[str, str] | None:
-    parsed = _parse_quantity_number(str(value or ""))
-    unit_text = str(unit or "").strip().upper()
-    unit_match = PREFERRED_UNIT_PATTERN.search(unit_text)
-    if parsed is None or unit_match is None:
+    unit_text = str(unit or "").strip()
+    canonical_unit = _canonical_qty_unit(unit_text) or _canonical_qty_unit(str(value or ""))
+    parsed = _parse_quantity_number(str(value or ""), unit=canonical_unit)
+    if parsed is None or canonical_unit is None:
         return None
-    canonical_unit = "LB" if unit_match.group(1).upper().startswith(("LB", "POUND")) else "GAL"
     return {
         "value": f"{parsed:,}",
         "unit": canonical_unit,
@@ -329,6 +530,21 @@ def _candidate(label: str, value: str) -> dict[str, str]:
     }
 
 
+def _expand_bol_candidate(label: str, value: str) -> list[dict[str, str]]:
+    """Split explicitly labeled Shipment / Order pairs without splitting real IDs."""
+    normalized_label = re.sub(r"\s+", " ", str(label)).strip()
+    normalized_value = re.sub(r"\s+", "", str(value)).strip()
+    label_key = normalized_label.casefold()
+    if "shipment" in label_key and "order" in label_key:
+        parts = [part for part in normalized_value.split("/") if part]
+        if len(parts) == 2:
+            return [
+                _candidate("SHIPMENT NUMBER", parts[0]),
+                _candidate("ORDER NUMBER", parts[1]),
+            ]
+    return [_candidate(normalized_label, normalized_value)]
+
+
 def _document_bol_candidates(pdf_text: str) -> list[dict[str, str]]:
     """Recover high-confidence candidates damaged by PDF line wrapping."""
     candidates: list[dict[str, str]] = []
@@ -352,6 +568,20 @@ def _document_bol_candidates(pdf_text: str) -> list[dict[str, str]]:
     )
     for match in inline:
         candidates.append(_candidate(match.group(1), match.group(2)))
+
+    shipment_order = re.search(
+        r"(?:OUR\s+REFERENCES?\s*)?\(\s*SHIPMENT\s*/\s*ORDER\s*\)"
+        r"\s*[/:\-]?\s*(\d{6,14})\s*/\s*(\d{6,14})",
+        pdf_text,
+        re.IGNORECASE,
+    )
+    if shipment_order:
+        candidates.extend(
+            [
+                _candidate("SHIPMENT NUMBER", shipment_order.group(1)),
+                _candidate("ORDER NUMBER", shipment_order.group(2)),
+            ]
+        )
 
     # OLIN's PDF text is column-ordered: values can appear far from labels.
     if "OLIN ORDER NUMBER" in pdf_text.upper() and "OLIN REFERENCE NO" in pdf_text.upper():
@@ -390,9 +620,9 @@ def _normalize_llm_candidates(value: Any) -> list[dict[str, str]]:
         label = str(option.get("label") or "").strip()
         candidate_value = str(option.get("value") or "").strip()
         if label and candidate_value:
-            candidate = _candidate(label, candidate_value)
-            if candidate not in candidates:
-                candidates.append(candidate)
+            for candidate in _expand_bol_candidate(label, candidate_value):
+                if candidate not in candidates:
+                    candidates.append(candidate)
     return candidates
 
 
@@ -409,7 +639,14 @@ def _resolve_supplier_bol(
         options.append(document_candidates[0])
     # OLIN documents expose two explicit alternatives that require user choice.
     supplier = str(item.get("railcar_supplier") or "").strip()
-    if supplier.casefold() == "olin":
+    document_labels = {candidate["label"] for candidate in document_candidates}
+    has_shipment_order_pair = {
+        "SHIPMENT NUMBER",
+        "ORDER NUMBER",
+    }.issubset(document_labels)
+    if has_shipment_order_pair and "/" in current:
+        current = ""
+    if supplier.casefold() == "olin" or has_shipment_order_pair:
         for candidate in document_candidates:
             if candidate not in options:
                 options.append(candidate)
@@ -567,6 +804,9 @@ PDF text to analyze:
                 "_Quantity Options": json.dumps(quantity_options, ensure_ascii=False),
                 "_Quantity Choice Required": quantity_choice_required,
                 "_Shipper Choice Required": bool(item.get("shipper_choice_required")),
+                "_Invalid BOL": False,
+                "_Row ID": "",
+                "_Match Fingerprint": "",
                 "_Upload Order": 0,
             }
         )
@@ -618,6 +858,9 @@ def file_dependencies(row: pd.Series | dict[str, Any]) -> list[str]:
             return row.get(key)
         return row.get(key) if key in row.index else None
 
+    if str(_get("Tracking Status") or "").strip() == "Invalid":
+        return []
+
     deps: list[str] = []
     match_status = str(_get("Match Status") or "").strip().casefold()
     if match_status in ("unmatched", "partial"):
@@ -634,15 +877,7 @@ def file_dependencies(row: pd.Series | dict[str, Any]) -> list[str]:
     ).strip():
         deps.append(DEP_QUANTITY)
 
-    car_id = str(_get("Railcar ID") or "").strip()
-    car_num = str(_get("Railcar Number") or "").strip()
-    notes = str(_get("Notes") or "")
-    if (
-        len(car_id) != 4
-        or not car_num.isdigit()
-        or not (1 <= len(car_num) <= 6)
-        or "Invalid or missing railcar" in notes
-    ):
+    if not railcar_fields_valid(_get("Railcar ID"), _get("Railcar Number")):
         deps.append(DEP_RAILCAR)
 
     tracking = str(_get("Tracking Status") or "").strip()

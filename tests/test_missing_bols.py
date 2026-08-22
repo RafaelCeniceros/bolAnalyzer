@@ -11,7 +11,9 @@ from src.missing_bols import (
     augment_with_still_missing,
     classify_results,
     load_tracking_log,
+    load_tracking_log_from_paste,
     order_index,
+    reclassify_session,
 )
 
 TRACKING_COLUMNS = [
@@ -38,6 +40,16 @@ def _make_tracking_log(rows: list[dict]) -> io.BytesIO:
     buffer.seek(0)
     buffer.name = "tracking_log.xlsx"
     return buffer
+
+
+AP_COLUMNS = [c for c in TRACKING_COLUMNS if c != "Activity Report Status"]
+
+
+def _paste_ap_bk(rows: list[dict]) -> tuple[str, str]:
+    df = pd.DataFrame(rows, columns=TRACKING_COLUMNS)
+    ap_tsv = df[AP_COLUMNS].to_csv(index=False, sep="\t")
+    bk_tsv = df[["Activity Report Status"]].to_csv(index=False, sep="\t")
+    return ap_tsv, bk_tsv
 
 
 def _row(
@@ -112,6 +124,52 @@ class TrackingLogFilterTests(unittest.TestCase):
         self.assertEqual(list(log.missing.index), list(range(len(log.missing))))
 
 
+class TrackingLogPasteTests(unittest.TestCase):
+    def test_two_step_paste_matches_excel_filters(self):
+        rows = [
+            _row(100, "GATX", "111", supplier="BRENNTAG", commodity="ACID?"),
+            _row(101, "UTLX", "222", commodity="ACRONAL 4671"),
+            _row(102, "OLNX", "333", status="Diverted"),
+            _row(103, "PLTX", "444", status="Duplicate"),
+            _row(104, "CMJX", "555", status="15 Day ETA"),
+        ]
+        ap_tsv, bk_tsv = _paste_ap_bk(rows)
+        log = load_tracking_log_from_paste(ap_tsv, bk_tsv)
+        self.assertEqual(len(log.reference), 5)
+        self.assertEqual(list(log.missing["Entry #"]), ["104"])
+
+    def test_bk_without_status_header_still_works(self):
+        rows = [_row(200, "GATX", "111")]
+        ap_tsv, _ = _paste_ap_bk(rows)
+        bk_tsv = "BK\n15 Day ETA\n"
+        log = load_tracking_log_from_paste(ap_tsv, bk_tsv)
+        self.assertEqual(list(log.missing["Entry #"]), ["200"])
+
+    def test_row_count_mismatch_raises(self):
+        rows = [_row(100, "GATX", "111"), _row(101, "UTLX", "222")]
+        ap_tsv, _ = _paste_ap_bk(rows)
+        bk_tsv = "Activity Report Status\n15 Day ETA\n"
+        with self.assertRaises(ValueError) as ctx:
+            load_tracking_log_from_paste(ap_tsv, bk_tsv)
+        self.assertIn("mismo número de filas", str(ctx.exception))
+
+    def test_bk_must_be_single_column(self):
+        rows = [_row(100, "GATX", "111")]
+        ap_tsv, _ = _paste_ap_bk(rows)
+        bk_tsv = "Activity Report Status\tExtra\n15 Day ETA\tx\n"
+        with self.assertRaises(ValueError) as ctx:
+            load_tracking_log_from_paste(ap_tsv, bk_tsv)
+        self.assertIn("una sola columna", str(ctx.exception))
+
+    def test_empty_paste_raises(self):
+        with self.assertRaises(ValueError):
+            load_tracking_log_from_paste("", "Activity Report Status\nOK\n")
+        with self.assertRaises(ValueError):
+            load_tracking_log_from_paste(
+                "Entry #\tRailcar  ID\n1\tGATX\n", ""
+            )
+
+
 def _result_row(car_id: str, number: str, supplier_bol: str = "", seals: str = "") -> pd.Series:
     return pd.Series(
         {
@@ -129,15 +187,188 @@ class ClassifyResultsTests(unittest.TestCase):
         self.counter_start = 1000
 
     def test_matches_missing_bol_by_id_and_number(self):
-        rows = [_row(1000, "GATX", "70811", commodity="US-EXP 1520?")]
+        rows = [
+            _row(
+                1000,
+                "GATX",
+                "70811",
+                supplier="CMJ",
+                commodity="LUBEOIL?",
+            )
+        ]
         log = load_tracking_log(_make_tracking_log(rows))
-        results = pd.DataFrame([_result_row("GATX", "70811")])
+        result = _result_row("GATX", "70811")
+        result["Railcar Supplier"] = "LLM SUPPLIER"
+        result["Commodity"] = "LLM COMMODITY"
+        results = pd.DataFrame([result])
         counter = EntryCounter(log.max_entry)
 
         classified = classify_results(results, log, pdf_text="", counter=counter)
 
         self.assertEqual(classified.loc[0, "Tracking Status"], "Solved")
         self.assertEqual(classified.loc[0, "Entry #"], "1000")
+        self.assertEqual(classified.loc[0, "Railcar Supplier"], "CMJ")
+        self.assertEqual(classified.loc[0, "Commodity"], "LUBEOIL?")
+
+
+class SessionReclassificationTests(unittest.TestCase):
+    def _frame(self, rows: list[dict]) -> pd.DataFrame:
+        defaults = {
+            "Entry #": "",
+            "Tracking Status": "New",
+            "Railcar Supplier": "PILOT",
+            "Commodity": "B99",
+            "Supplier's BOL": "",
+            "Seal Numbers": "",
+            "Duplicate Reason": "",
+            "Notes": "",
+            "_Invalid BOL": False,
+            "_Match Fingerprint": "",
+        }
+        return pd.DataFrame([{**defaults, **row} for row in rows])
+
+    def test_first_session_row_solves_missing_and_second_is_duplicate(self):
+        log = load_tracking_log(
+            _make_tracking_log(
+                [_row(1000, "GATX", "70811", po_bol="TRACK-OLD", seals="OLD")]
+            )
+        )
+        frame = self._frame(
+            [
+                {
+                    "Railcar ID": "GATX",
+                    "Railcar Number": "70811",
+                    "Supplier's BOL": "SESSION-1",
+                    "Seal Numbers": "73335-73338",
+                    "_Row ID": "pdf:0",
+                },
+                {
+                    "Railcar ID": "GATX",
+                    "Railcar Number": "70811",
+                    "Supplier's BOL": "SESSION-1",
+                    "Seal Numbers": "73336",
+                    "_Row ID": "pdf:1",
+                },
+            ]
+        )
+        result = reclassify_session(
+            [{"source_file": "pdf", "pdf_text": ""}], {"pdf": frame}, log
+        )["pdf"]
+        self.assertEqual(list(result["Tracking Status"]), ["Solved", "Duplicate"])
+        self.assertIn("sesión", result.at[1, "Duplicate Reason"])
+        self.assertTrue(result.at[1, "_Match Fingerprint"])
+        result.at[0, "Commodity"] = "CLEAN LUBEOIL"
+        rerun = reclassify_session(
+            [{"source_file": "pdf", "pdf_text": ""}], {"pdf": result}, log
+        )["pdf"]
+        self.assertEqual(rerun.at[0, "Commodity"], "CLEAN LUBEOIL")
+
+    def test_seal_range_matches_individual_seal(self):
+        log = load_tracking_log(
+            _make_tracking_log(
+                [
+                    _row(
+                        1000,
+                        "GATX",
+                        "70811",
+                        commodity="B99",
+                        po_bol="OTHER",
+                        seals="73335-73338",
+                        status="Pulled",
+                    )
+                ]
+            )
+        )
+        frame = self._frame(
+            [
+                {
+                    "Railcar ID": "GATX",
+                    "Railcar Number": "70811",
+                    "Supplier's BOL": "NEW",
+                    "Seal Numbers": "73336",
+                    "_Row ID": "pdf:0",
+                }
+            ]
+        )
+        result = reclassify_session(
+            [{"source_file": "pdf", "pdf_text": ""}], {"pdf": frame}, log
+        )["pdf"]
+        self.assertEqual(result.at[0, "Tracking Status"], "Duplicate")
+        self.assertIn("Seals", result.at[0, "Duplicate Reason"])
+
+    def test_false_positive_override_is_match_specific_and_resequences_new(self):
+        log = load_tracking_log(
+            _make_tracking_log(
+                [
+                    _row(
+                        1000,
+                        "GATX",
+                        "70811",
+                        commodity="B99",
+                        po_bol="MATCH-A",
+                        status="Pulled",
+                    )
+                ]
+            )
+        )
+        frame = self._frame(
+            [
+                {
+                    "Railcar ID": "GATX",
+                    "Railcar Number": "70811",
+                    "Supplier's BOL": "MATCH-A",
+                    "_Row ID": "pdf:0",
+                },
+                {
+                    "Railcar ID": "UTLX",
+                    "Railcar Number": "1",
+                    "Supplier's BOL": "NEW-B",
+                    "_Row ID": "pdf:1",
+                },
+            ]
+        )
+        items = [{"source_file": "pdf", "pdf_text": ""}]
+        first = reclassify_session(items, {"pdf": frame}, log)["pdf"]
+        fingerprint = first.at[0, "_Match Fingerprint"]
+        overridden = reclassify_session(
+            items, {"pdf": first}, log, {fingerprint}
+        )["pdf"]
+        self.assertEqual(list(overridden["Tracking Status"]), ["New", "New"])
+        self.assertEqual(list(overridden["Entry #"]), ["1001", "1002"])
+
+        overridden.at[0, "Seal Numbers"] = "CHANGED"
+        changed = reclassify_session(
+            items, {"pdf": overridden}, log, {fingerprint}
+        )["pdf"]
+        self.assertEqual(changed.at[0, "Tracking Status"], "Duplicate")
+        self.assertNotEqual(changed.at[0, "_Match Fingerprint"], fingerprint)
+
+    def test_invalid_row_does_not_consume_entry(self):
+        log = load_tracking_log(
+            _make_tracking_log(
+                [_row(1000, "GATX", "1", commodity="B99", status="Pulled")]
+            )
+        )
+        frame = self._frame(
+            [
+                {
+                    "Tracking Status": "Invalid",
+                    "_Invalid BOL": True,
+                    "_Row ID": "pdf:0",
+                },
+                {
+                    "Railcar ID": "UTLX",
+                    "Railcar Number": "2",
+                    "Supplier's BOL": "NEW",
+                    "_Row ID": "pdf:1",
+                },
+            ]
+        )
+        result = reclassify_session(
+            [{"source_file": "pdf", "pdf_text": ""}], {"pdf": frame}, log
+        )["pdf"]
+        self.assertEqual(result.at[0, "Entry #"], "")
+        self.assertEqual(result.at[1, "Entry #"], "1001")
 
     def test_duplicate_detected_via_matching_po_bol(self):
         rows = [

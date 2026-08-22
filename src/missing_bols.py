@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import BinaryIO
 
@@ -62,7 +62,14 @@ STATUS_STILL_MISSING = "Still Missing"
 STATUS_SOLVED = "Solved"
 STATUS_NEW = "New"
 STATUS_DUPLICATE = "Duplicate"
-STATUS_TAGS = [STATUS_STILL_MISSING, STATUS_SOLVED, STATUS_NEW, STATUS_DUPLICATE]
+STATUS_INVALID = "Invalid"
+STATUS_TAGS = [
+    STATUS_STILL_MISSING,
+    STATUS_SOLVED,
+    STATUS_NEW,
+    STATUS_DUPLICATE,
+    STATUS_INVALID,
+]
 
 # Sort priority used by order_index() for the default "status" order mode:
 # Missing-list-derived rows (still missing or solved) first, then New, then
@@ -72,6 +79,7 @@ STATUS_GROUP_PRIORITY = {
     STATUS_SOLVED: 0,
     STATUS_NEW: 1,
     STATUS_DUPLICATE: 2,
+    STATUS_INVALID: 3,
 }
 
 ORDER_MODES = ["status", "upload", "entry"]
@@ -98,13 +106,32 @@ def _normalize_bol_value(value: object) -> str:
 
 
 def _normalize_seal_tokens(value: object) -> set[str]:
-    text = str(value or "")
-    tokens = re.split(r"[,\s;/]+", text)
-    return {
-        cleaned
-        for token in tokens
-        if (cleaned := re.sub(r"[^A-Z0-9]", "", token.upper()))
-    }
+    text = re.sub(r"\s*-\s*", "-", str(value or "").upper())
+    tokens: set[str] = set()
+    for part in re.split(r"[,\s;/]+", text):
+        if not part:
+            continue
+        range_match = re.fullmatch(r"([A-Z]*)(\d+)-([A-Z]*)(\d+)", part)
+        if range_match:
+            left_prefix, left_number, right_prefix, right_number = range_match.groups()
+            right_prefix = right_prefix or left_prefix
+            normalized_range = f"{left_prefix}{left_number}-{right_prefix}{right_number}"
+            tokens.update(
+                {
+                    normalized_range,
+                    f"{left_prefix}{left_number}",
+                    f"{right_prefix}{right_number}",
+                }
+            )
+            if left_prefix == right_prefix:
+                start, end = int(left_number), int(right_number)
+                if 0 <= end - start <= 1000:
+                    tokens.update(f"{left_prefix}{number}" for number in range(start, end + 1))
+            continue
+        cleaned = re.sub(r"[^A-Z0-9]", "", part)
+        if cleaned:
+            tokens.add(cleaned)
+    return tokens
 
 
 def _format_entry(value: object) -> str:
@@ -190,9 +217,28 @@ def _read_sheet(source: str | Path | BinaryIO) -> pd.DataFrame:
     return pd.read_excel(source, sheet_name=0, engine=engine, dtype=object)
 
 
-def load_tracking_log(source: str | Path | BinaryIO) -> TrackingLog:
-    raw = _read_sheet(source)
+def parse_clipboard_table(text: str) -> pd.DataFrame:
+    """Parse a clipboard paste (TSV preferred, CSV fallback) into a DataFrame."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        raise ValueError("El pegado está vacío.")
 
+    frame = pd.read_csv(StringIO(cleaned), sep="\t", dtype=object, engine="python")
+    if frame.shape[1] == 1:
+        frame = pd.read_csv(StringIO(cleaned), sep=",", dtype=object, engine="python")
+
+    def _row_blank(row: pd.Series) -> bool:
+        return all(str(value).strip() in ("", "nan", "None") for value in row)
+
+    if not frame.empty:
+        frame = frame.loc[~frame.apply(_row_blank, axis=1)].reset_index(drop=True)
+
+    if frame.empty:
+        raise ValueError("El pegado no contiene filas de datos.")
+    return frame
+
+
+def load_tracking_log_from_dataframe(raw: pd.DataFrame) -> TrackingLog:
     canonical_col_for: dict[object, str] = {}
     status_col: object | None = None
     for col in raw.columns:
@@ -269,6 +315,42 @@ def load_tracking_log(source: str | Path | BinaryIO) -> TrackingLog:
     )
 
 
+def load_tracking_log(source: str | Path | BinaryIO) -> TrackingLog:
+    return load_tracking_log_from_dataframe(_read_sheet(source))
+
+
+def load_tracking_log_from_paste(ap_text: str, bk_text: str) -> TrackingLog:
+    """Build a TrackingLog from two clipboard pastes: columns A–P, then BK status."""
+    ap_df = parse_clipboard_table(ap_text)
+    bk_df = parse_clipboard_table(bk_text)
+
+    if bk_df.shape[1] != 1:
+        raise ValueError(
+            f"La columna BK debe ser una sola columna; se recibieron {bk_df.shape[1]}."
+        )
+    if len(ap_df) != len(bk_df):
+        raise ValueError(
+            f"A–P y BK deben tener el mismo número de filas de datos "
+            f"(A–P={len(ap_df)}, BK={len(bk_df)})."
+        )
+
+    # Ensure BK is recognized as Activity Report Status (or last-column fallback).
+    bk_header = str(bk_df.columns[0])
+    if _normalize_header(bk_header) != _STATUS_HEADER:
+        bk_df = bk_df.rename(columns={bk_df.columns[0]: "Activity Report Status"})
+
+    # Avoid duplicate column names if A–P already includes a status-like header.
+    status_name = bk_df.columns[0]
+    if status_name in ap_df.columns:
+        ap_df = ap_df.drop(columns=[status_name])
+
+    merged = pd.concat(
+        [ap_df.reset_index(drop=True), bk_df.reset_index(drop=True)],
+        axis=1,
+    )
+    return load_tracking_log_from_dataframe(merged)
+
+
 def missing_report_to_excel_bytes(df: pd.DataFrame) -> bytes:
     """Excel export matching the expected Missing BOLs report format."""
     buffer = BytesIO()
@@ -334,12 +416,20 @@ def classify_results(
     notes: list[str] = []
     duplicate_reasons: list[str] = []
 
-    for _, row in classified.iterrows():
+    for row_index, row in classified.iterrows():
         key = (_clean_id(row.get("Railcar ID")), _clean_number(row.get("Railcar Number")))
         existing_note = str(row.get("Notes") or "").strip()
 
         missing_row = tracking_log.missing_lookup.get(key)
         if missing_row is not None:
+            # The Tracking Log is the first-party source for a Missing BOL's
+            # canonical supplier/commodity during guided review.
+            classified.at[row_index, "Railcar Supplier"] = str(
+                missing_row.get("Railcar Supplier") or ""
+            ).strip()
+            classified.at[row_index, "Commodity"] = str(
+                missing_row.get("Commodity") or ""
+            ).strip()
             entries.append(_format_entry(missing_row["Entry #"]))
             statuses.append(STATUS_SOLVED)
             notes.append(existing_note)
@@ -386,6 +476,209 @@ def classify_results(
     return classified
 
 
+def _match_fingerprint(
+    row_id: str, source: str, candidate_id: str, reason: str, evidence: str
+) -> str:
+    normalized_reason = re.sub(r"\s+", " ", reason.strip()).casefold()
+    return "|".join(
+        (row_id, source, candidate_id, normalized_reason, evidence.casefold())
+    )
+
+
+def _base_note(value: object) -> str:
+    """Remove notes generated by a previous classification pass."""
+    text = str(value or "")
+    text = re.sub(r"\s*Duplicado de Entry #[^.\n]*\.", " ", text)
+    text = re.sub(
+        r"\s*Nuevo BOL: no está en Missing BOLs ni se detectó duplicado\.",
+        " ",
+        text,
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def reclassify_session(
+    review_items: list[dict[str, object]],
+    review_results: dict[str, pd.DataFrame],
+    tracking_log: TrackingLog | None,
+    duplicate_overrides: set[str] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Reclassify every reviewed row in stable file/row order.
+
+    The first valid row for a missing railcar claims it as Solved. Later rows
+    can match either Tracking Log history or an earlier Solved/New session row.
+    """
+    if tracking_log is None:
+        return {name: frame.copy() for name, frame in review_results.items()}
+
+    overrides = duplicate_overrides or set()
+    output = {name: frame.copy() for name, frame in review_results.items()}
+    claimed_missing: set[tuple[str, str]] = set()
+    peers: list[dict[str, object]] = []
+    next_entry = int(tracking_log.max_entry)
+    today = date.today()
+    this_month = (today.year, today.month)
+    last_month_anchor = today.replace(day=1) - timedelta(days=1)
+    last_month = (last_month_anchor.year, last_month_anchor.month)
+
+    for item in review_items:
+        source_file = str(item.get("source_file") or "")
+        pdf_text = str(item.get("pdf_text") or "")
+        frame = output.get(source_file)
+        if frame is None:
+            continue
+        for position, row_index in enumerate(frame.index):
+            row = frame.loc[row_index]
+            row_id = str(row.get("_Row ID") or f"{source_file}:{position}")
+            frame.at[row_index, "_Row ID"] = row_id
+            frame.at[row_index, "_Match Fingerprint"] = ""
+            base_note = _base_note(row.get("Notes"))
+
+            if bool(row.get("_Invalid BOL")) or str(
+                row.get("Tracking Status") or ""
+            ) == STATUS_INVALID:
+                frame.at[row_index, "Entry #"] = ""
+                frame.at[row_index, "Tracking Status"] = STATUS_INVALID
+                frame.at[row_index, "Duplicate Reason"] = ""
+                frame.at[row_index, "Notes"] = base_note
+                continue
+
+            key = (
+                _clean_id(row.get("Railcar ID")),
+                _clean_number(row.get("Railcar Number")),
+            )
+            extracted_bol = _normalize_bol_value(row.get("Supplier's BOL"))
+            extracted_seals = _normalize_seal_tokens(row.get("Seal Numbers"))
+            evidence = ":".join(
+                (
+                    key[0],
+                    key[1],
+                    extracted_bol,
+                    ",".join(sorted(extracted_seals)),
+                )
+            )
+            missing_row = tracking_log.missing_lookup.get(key)
+
+            if key[0] and key[1] and missing_row is not None and key not in claimed_missing:
+                entry = _format_entry(missing_row["Entry #"])
+                same_missing = (
+                    str(row.get("Tracking Status") or "") == STATUS_SOLVED
+                    and _format_entry(row.get("Entry #")) == entry
+                )
+                frame.at[row_index, "Entry #"] = entry
+                frame.at[row_index, "Tracking Status"] = STATUS_SOLVED
+                if not same_missing or not str(
+                    row.get("Railcar Supplier") or ""
+                ).strip():
+                    frame.at[row_index, "Railcar Supplier"] = str(
+                        missing_row.get("Railcar Supplier") or ""
+                    ).strip()
+                current_commodity = str(row.get("Commodity") or "").strip()
+                if not same_missing or not current_commodity:
+                    frame.at[row_index, "Commodity"] = str(
+                        missing_row.get("Commodity") or ""
+                    ).strip()
+                frame.at[row_index, "Duplicate Reason"] = ""
+                frame.at[row_index, "Notes"] = base_note
+                claimed_missing.add(key)
+                peers.append(
+                    {
+                        "key": key,
+                        "entry": entry,
+                        "row_id": row_id,
+                        "bol": extracted_bol,
+                        "seals": extracted_seals,
+                    }
+                )
+                continue
+
+            matched_entry = ""
+            matched_reason = ""
+            matched_fingerprint = ""
+            if key[0] and key[1]:
+                for candidate in tracking_log.reference_lookup.get(key, []):
+                    reason = _duplicate_match(
+                        candidate,
+                        extracted_bol,
+                        extracted_seals,
+                        pdf_text,
+                        this_month,
+                        last_month,
+                    )
+                    if not reason:
+                        continue
+                    candidate_entry = _format_entry(candidate["Entry #"])
+                    fingerprint = _match_fingerprint(
+                        row_id, "tracking", candidate_entry, reason, evidence
+                    )
+                    if fingerprint in overrides:
+                        continue
+                    matched_entry, matched_reason = candidate_entry, reason
+                    matched_fingerprint = fingerprint
+                    break
+
+            if not matched_entry:
+                for peer in peers:
+                    if peer["key"] != key:
+                        continue
+                    reason = ""
+                    peer_bol = str(peer["bol"])
+                    peer_seals = set(peer["seals"])
+                    if extracted_bol and peer_bol and (
+                        extracted_bol == peer_bol
+                        or extracted_bol in peer_bol
+                        or peer_bol in extracted_bol
+                    ):
+                        reason = "Supplier's PO/BOL coincide con otro BOL de la sesión"
+                    elif extracted_seals and peer_seals and extracted_seals & peer_seals:
+                        reason = "Seals coinciden con otro BOL de la sesión"
+                    if not reason:
+                        continue
+                    fingerprint = _match_fingerprint(
+                        row_id, "session", str(peer["row_id"]), reason, evidence
+                    )
+                    if fingerprint in overrides:
+                        continue
+                    matched_entry = str(peer["entry"])
+                    matched_reason = reason
+                    matched_fingerprint = fingerprint
+                    break
+
+            if matched_entry:
+                frame.at[row_index, "Entry #"] = matched_entry
+                frame.at[row_index, "Tracking Status"] = STATUS_DUPLICATE
+                frame.at[row_index, "Duplicate Reason"] = (
+                    f"Entry #{matched_entry}: {matched_reason}"
+                )
+                frame.at[row_index, "_Match Fingerprint"] = matched_fingerprint
+                frame.at[row_index, "Notes"] = (
+                    f"{base_note} Duplicado de Entry #{matched_entry}: "
+                    f"{matched_reason}."
+                ).strip()
+                continue
+
+            next_entry += 1
+            entry = str(next_entry)
+            frame.at[row_index, "Entry #"] = entry
+            frame.at[row_index, "Tracking Status"] = STATUS_NEW
+            frame.at[row_index, "Duplicate Reason"] = ""
+            frame.at[row_index, "Notes"] = (
+                f"{base_note} Nuevo BOL: no está en Missing BOLs ni se detectó "
+                "duplicado."
+            ).strip()
+            peers.append(
+                {
+                    "key": key,
+                    "entry": entry,
+                    "row_id": row_id,
+                    "bol": extracted_bol,
+                    "seals": extracted_seals,
+                }
+            )
+
+    return output
+
+
 def augment_with_still_missing(
     results: pd.DataFrame, tracking_log: TrackingLog | None
 ) -> pd.DataFrame:
@@ -427,6 +720,9 @@ def augment_with_still_missing(
                 "_Quantity Options": "[]",
                 "_Quantity Choice Required": False,
                 "_Shipper Choice Required": False,
+                "_Invalid BOL": False,
+                "_Row ID": f"missing:{entry}",
+                "_Match Fingerprint": "",
                 "_Upload Order": -1,
             }
         )
@@ -448,6 +744,7 @@ def augment_with_still_missing(
                     "_BOL Choice Required",
                     "_Quantity Choice Required",
                     "_Shipper Choice Required",
+                    "_Invalid BOL",
                 )
                 else ""
             )

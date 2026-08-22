@@ -14,7 +14,14 @@ from src.bol_analyzer import (
     DEP_DUPLICATE,
     DEP_QUANTITY,
     DEP_RAILCAR,
+    _document_bol_candidates,
+    _resolve_supplier_bol,
+    blank_result_row,
+    clear_invalid_railcar_note,
     file_dependencies,
+    normalize_railcar_fields,
+    normalize_seal_numbers,
+    railcar_fields_valid,
     row_dependencies_resolved,
 )
 from src.missing_bols import EntryCounter, augment_with_still_missing, classify_results
@@ -73,6 +80,38 @@ class FileDependenciesTests(unittest.TestCase):
         )
         self.assertIn(DEP_RAILCAR, deps)
 
+    def test_valid_railcar_ignores_stale_note(self):
+        deps = file_dependencies(
+            _base_row(Notes="Invalid or missing railcar ID/number.")
+        )
+        self.assertNotIn(DEP_RAILCAR, deps)
+
+    def test_normalize_railcar_fields_split_combined(self):
+        self.assertEqual(normalize_railcar_fields("GATX718540", ""), ("GATX", "718540"))
+        self.assertEqual(normalize_railcar_fields("gatx", "718540"), ("GATX", "718540"))
+        self.assertEqual(normalize_railcar_fields("GATX-718540", ""), ("GATX", "718540"))
+        self.assertTrue(railcar_fields_valid("GATX", "718540"))
+        self.assertFalse(railcar_fields_valid("XX", "1"))
+        self.assertEqual(
+            clear_invalid_railcar_note("Seals ok. Invalid or missing railcar ID/number."),
+            "Seals ok.",
+        )
+
+    def test_normalize_seals_uses_comma_space_and_preserves_ranges(self):
+        self.assertEqual(
+            normalize_seal_numbers("73335; 73336\n73337 73340 - 73342"),
+            "73335, 73336, 73337, 73340-73342",
+        )
+
+    def test_blank_manual_row_has_internal_columns_and_stable_identity(self):
+        row = blank_result_row("manual.pdf", upload_order=7, row_id="manual:7")
+        self.assertEqual(row["Source File"], "manual.pdf")
+        self.assertEqual(row["Tracking Status"], "New")
+        self.assertEqual(row["_Row ID"], "manual:7")
+        self.assertEqual(row["_Match Fingerprint"], "")
+        self.assertFalse(row["_Invalid BOL"])
+        self.assertIn(DEP_RAILCAR, file_dependencies(row))
+
     def test_duplicate_is_listed_but_not_actionable_blocker(self):
         row = _base_row(**{"Tracking Status": "Duplicate", "Duplicate Reason": "Entry #9: seals"})
         deps = file_dependencies(row)
@@ -84,6 +123,55 @@ class FileDependenciesTests(unittest.TestCase):
             _base_row(**{"Supplier's BOL": "", "Tracking Status": "New"})
         )
         self.assertIn(DEP_BOL_MISSING, deps)
+
+    def test_invalid_bol_has_no_blocking_dependencies(self):
+        row = _base_row(
+            **{
+                "Tracking Status": "Invalid",
+                "Railcar ID": "",
+                "Railcar Number": "",
+                "Supplier's BOL": "",
+                "Match Status": "unmatched",
+            }
+        )
+        self.assertEqual(file_dependencies(row), [])
+
+
+class ShipmentOrderCandidateTests(unittest.TestCase):
+    def test_document_references_are_two_candidates(self):
+        text = (
+            "Our References (Shipment / order) / "
+            "4112583701 / 4514580772\nRailcar number UTLX200592"
+        )
+        candidates = _document_bol_candidates(text)
+        self.assertIn(
+            {"label": "SHIPMENT NUMBER", "value": "4112583701"}, candidates
+        )
+        self.assertIn(
+            {"label": "ORDER NUMBER", "value": "4514580772"}, candidates
+        )
+
+    def test_joined_llm_value_is_not_kept_as_selection(self):
+        candidates = _document_bol_candidates(
+            "Our References (Shipment / order) / 4112583701 / 4514580772"
+        )
+        item = {
+            "railcar_supplier": "SOLVAY",
+            "suppliers_bol": "4112583701/4514580772",
+            "bol_candidates": [
+                {
+                    "label": "OUR REFERENCES (SHIPMENT / ORDER)",
+                    "value": "4112583701/4514580772",
+                }
+            ],
+        }
+        options, required = _resolve_supplier_bol(item, candidates, {})
+        self.assertTrue(required)
+        self.assertEqual(item["suppliers_bol"], "")
+        self.assertEqual(
+            {option["value"] for option in options},
+            {"4112583701", "4514580772"},
+        )
 
 
 class DuplicateReasonTests(unittest.TestCase):

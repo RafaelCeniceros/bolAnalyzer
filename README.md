@@ -32,14 +32,19 @@ streamlit run app.py
    Puedes guardar/actualizar la configuración; provider/model quedan en un archivo
    local ignorado por Git y la API key se guarda en macOS Keychain.
    Usa el toggle **Español / English** para cambiar el idioma de la interfaz.
-2. Sube un Excel o CSV con columnas **Supplier**, **Commodity**, **Shipper** (A/B/C). Queda en caché hasta que lo actualices y se puede volver a exportar.
-3. Opcionalmente, sube un Excel de Missing BOLs. Si `Railcar ID` y `Railcar #` coinciden, la app agrega el `Entry #`.
-4. Sube uno o más PDFs de BOL. La app procesa uno, espera la validación humana
+2. Carga el **Tracking Log** obligatorio desde Excel o pegando A–P y BK por
+   separado. La app genera el catálogo activo con combinaciones únicas
+   Supplier + Commodity y excluye commodities con `?`. El botón de caché
+   permite reemplazar explícitamente `data/catalog.json`.
+3. Sube uno o más PDFs de BOL. La app procesa uno, espera la validación humana
    y solo entonces procesa el siguiente con el catálogo actualizado.
-5. Revisa la tabla de resultados y:
+4. Revisa cada BOL. Si resuelve un Missing BOL, Supplier y Commodity del
+   Tracking Log tienen prioridad; un Commodity con `?` debe confirmarse sin el
+   signo antes de guardar.
+5. Revisa los resultados finales y:
    - Descarga CSV o Excel
    - Copia al portapapeles (TSV) para pegar en otra hoja
-   - Completa manualmente cualquier match faltante y guárdalo en el catálogo
+   - Completa manualmente cualquier match faltante para la sesión
 
 Cuando un supplier presenta varias referencias posibles (por ejemplo, **OLIN
 REFERENCE NO** y **OLIN ORDER NUMBER**), la aplicación pide seleccionar cuál

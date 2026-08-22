@@ -88,6 +88,10 @@ def add_catalog_record(
     shipper_value = (shipper or "").strip()
     if not supplier_value or not commodity_value:
         raise ValueError("Supplier y Commodity son obligatorios.")
+    if "?" in commodity_value:
+        raise ValueError(
+            "El Commodity debe confirmarse sin '?' antes de agregarlo al catálogo."
+        )
     current = (
         df.copy()
         if df is not None
@@ -97,6 +101,38 @@ def add_catalog_record(
         [dict(zip(EXPECTED_COLUMNS, [supplier_value, commodity_value, shipper_value]))]
     )
     return pd.concat([current, new_row], ignore_index=True).drop_duplicates().reset_index(drop=True)
+
+
+def catalog_from_tracking_reference(reference: pd.DataFrame) -> pd.DataFrame:
+    """Build the active catalog from unique Tracking Log supplier/commodity pairs."""
+    required = ("Railcar Supplier", "Commodity")
+    missing = [column for column in required if column not in reference.columns]
+    if missing:
+        raise ValueError(f"Faltan columnas para generar el catálogo: {missing}")
+
+    catalog = reference[list(required)].copy()
+    catalog.columns = ["Supplier", "Commodity"]
+    for column in ("Supplier", "Commodity"):
+        catalog[column] = (
+            catalog[column]
+            .fillna("")
+            .astype(str)
+            .str.replace(r"\s+", " ", regex=True)
+            .str.strip()
+        )
+    invalid_supplier = catalog["Supplier"].str.casefold().isin(("", "nan", "none"))
+    invalid_commodity = catalog["Commodity"].str.casefold().isin(("", "nan", "none"))
+    catalog = catalog[
+        ~invalid_supplier
+        & ~invalid_commodity
+        & ~catalog["Commodity"].str.contains("?", regex=False)
+    ].copy()
+    catalog["_pair"] = (
+        catalog["Supplier"].str.casefold() + "\x1f" + catalog["Commodity"].str.casefold()
+    )
+    catalog = catalog.drop_duplicates("_pair", keep="first").drop(columns="_pair")
+    catalog["Shipper"] = ""
+    return catalog[list(EXPECTED_COLUMNS)].reset_index(drop=True)
 
 
 def catalog_to_excel_bytes(df: pd.DataFrame) -> bytes:

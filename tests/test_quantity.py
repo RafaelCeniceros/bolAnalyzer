@@ -55,9 +55,30 @@ class QuantityNormalizeTests(unittest.TestCase):
         self.assertEqual(item["shipped_qty_net"], "178,000")
         self.assertIn("ALERTA", item["quantity_alert"])
 
-    def test_ocr_odd_mixed_separators_best_effort(self):
-        # Rightmost separator is decimal → integer digits 17800
-        self.assertEqual(_parse_quantity_number("178,00.56"), 17800)
+    def test_ocr_odd_mixed_separators_repairs_thousands(self):
+        # 178,00.56 is a broken 178,000.56 — not 17,800
+        self.assertEqual(_parse_quantity_number("178,00.56"), 178000)
+
+    def test_trailing_cents_are_not_thousands(self):
+        self.assertEqual(_parse_quantity_number("178000.00"), 178000)
+        self.assertEqual(_parse_quantity_number("178,000.00"), 178000)
+        self.assertEqual(_parse_quantity_number("178.000,00"), 178000)
+        self.assertEqual(_parse_quantity_number("178,000,00"), 178000)
+        self.assertEqual(_parse_quantity_number("178.000.00"), 178000)
+        self.assertEqual(_parse_quantity_number("178000,00 LB"), 178000)
+
+    def test_gallon_cents_and_range(self):
+        self.assertEqual(_parse_quantity_number("21450.00 GAL"), 21450)
+        self.assertEqual(_parse_quantity_number("21,450.00 GAL"), 21450)
+        self.assertEqual(_parse_quantity_number("21,450,00 GAL"), 21450)
+        self.assertEqual(_parse_quantity_number("21.450,00 GAL"), 21450)
+        # Trailing ,000 is cents padding, not 24,645,000 gallons
+        self.assertEqual(_parse_quantity_number("24645,000 GAL"), 24645)
+        self.assertEqual(_parse_quantity_number("24645.000 GAL"), 24645)
+
+    def test_lb_dot_thousands_stays_in_range(self):
+        self.assertEqual(_parse_quantity_number("178.000 LB"), 178000)
+        self.assertEqual(_parse_quantity_number("180.610 LBS"), 180610)
 
 
 class ShipperOptionalTests(unittest.TestCase):
@@ -178,6 +199,9 @@ class ResultColumnsTests(unittest.TestCase):
                 "_Quantity Options",
                 "_Quantity Choice Required",
                 "_Shipper Choice Required",
+                "_Invalid BOL",
+                "_Row ID",
+                "_Match Fingerprint",
                 "_Upload Order",
             ],
         )

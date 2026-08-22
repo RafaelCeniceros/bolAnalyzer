@@ -27,18 +27,22 @@ from src.bol_analyzer import (
     INTERNAL_COLUMNS,
     RESULT_COLUMNS,
     analyze_pdf_text,
+    blank_result_row,
+    clear_invalid_railcar_note,
     dataframe_to_excel_bytes,
     dataframe_to_tsv,
     file_dependencies,
     normalize_quantity_value,
+    normalize_railcar_fields,
+    normalize_seal_numbers,
+    railcar_fields_valid,
     row_dependencies_resolved,
 )
 from src.catalog import (
     add_catalog_record,
+    catalog_from_tracking_reference,
     catalog_to_excel_bytes,
-    clear_cached_catalog,
     load_cached_catalog,
-    load_catalog,
     save_catalog,
     suppliers_in_catalog,
     commodities_for_supplier,
@@ -49,6 +53,7 @@ from src.llm_config import clear_llm_config, load_llm_config, save_llm_config
 from src.missing_bols import (
     ORDER_MODES,
     STATUS_DUPLICATE,
+    STATUS_INVALID,
     STATUS_NEW,
     STATUS_SOLVED,
     STATUS_STILL_MISSING,
@@ -57,9 +62,11 @@ from src.missing_bols import (
     augment_with_still_missing,
     classify_results,
     load_tracking_log,
+    load_tracking_log_from_paste,
     missing_report_to_excel_bytes,
     missing_report_to_tsv,
     order_index,
+    reclassify_session,
 )
 from src.pdf_extract import extract_pdf_text
 from src.pdf_preview import pdf_page_count, preview_available, render_pdf_page
@@ -72,6 +79,7 @@ STATUS_BADGE = {
     STATUS_SOLVED: "🟢 Solved",
     STATUS_NEW: "🟡 New",
     STATUS_DUPLICATE: "🔴 Duplicate",
+    STATUS_INVALID: "⚫ Invalid",
     STATUS_STILL_MISSING: "⚪ Still Missing",
 }
 
@@ -105,17 +113,41 @@ TEXT = {
         "llm_saved": "Configuración guardada; la API key está en macOS Keychain.",
         "llm_cleared": "Configuración LLM guardada eliminada.",
         "llm_save_error": "No se pudo guardar la configuración: {error}",
-        "cache_note": "El catálogo se cachea en `data/catalog.json` hasta que lo actualices.",
-        "catalog_title": "1. Catálogo Supplier / Commodity / Shipper",
+        "cache_note": "La caché del catálogo solo cambia cuando lo confirmas en el paso 1.",
+        "step_1": "1. Tracking Log",
+        "step_2": "2. BOLs",
+        "step_3": "3. Revisión",
+        "step_4": "4. Resultados",
+        "setup_title": "1. Tracking Log y catálogo",
+        "setup_help": "Carga el Tracking Log obligatorio. La app generará el catálogo activo con combinaciones únicas Supplier + Commodity, excluyendo commodities con `?`.",
+        "tracking_required": "Carga el Tracking Log para habilitar los siguientes pasos.",
+        "tracking_ready": "Tracking Log y catálogo activo preparados.",
+        "setup_summary": "**{total}** filas válidas · **{missing_count}** Missing BOLs · próximo Entry # **{next_entry}** · **{catalog_count}** combinaciones de catálogo",
+        "catalog_replace_cache": "Reemplazar catálogo en caché",
+        "catalog_cache_replaced": "Catálogo en caché reemplazado con {count} combinaciones.",
+        "catalog_empty_tracking": "El Tracking Log no produjo combinaciones Supplier + Commodity válidas sin `?`.",
+        "continue_bols": "Continuar a cargar BOLs",
+        "catalog_title": "Catálogo Supplier / Commodity / Shipper",
         "catalog_help": "Sube un Excel o CSV con columnas A=Supplier, B=Commodity, C=Shipper. Queda en caché hasta que lo vuelvas a subir.",
         "catalog_upload": "Archivo de catálogo", "catalog_clear": "Limpiar catálogo",
         "catalog_cleared": "Catálogo eliminado.", "catalog_loaded": "Catálogo cargado: {count} filas guardadas en caché.",
         "catalog_error": "No se pudo leer el catálogo: {error}", "catalog_active": "**Catálogo activo:** {count} filas",
         "catalog_preview": "Vista previa del catálogo", "catalog_csv": "Exportar catálogo CSV",
         "catalog_excel": "Exportar catálogo Excel", "catalog_empty": "No hay catálogo en caché. Súbelo antes de analizar PDFs.",
-        "analysis_title": "2. Analizar PDFs de BOL", "missing_config": "Falta configurar: {items}.",
+        "analysis_title": "2. Subir y analizar BOLs", "missing_config": "Falta configurar: {items}.",
         "catalog_word": "catálogo", "pdf_upload": "PDF(s) de Bill of Lading",
-        "missing_upload": "Tracking Log (Excel, opcional)",
+        "missing_upload": "Tracking Log (Excel)",
+        "missing_input_mode": "Cómo cargar el Tracking Log",
+        "missing_mode_upload": "Subir archivo",
+        "missing_mode_paste": "Pegar desde Excel",
+        "missing_paste_help": (
+            "Paso 1: copia columnas A–P del Tracking Log (incluye encabezado) y pégalas abajo. "
+            "Paso 2: copia solo la columna BK (Activity Report Status, misma cantidad de filas) y pégala. "
+            "Luego pulsa Cargar pegado."
+        ),
+        "missing_paste_ap": "Paso 1: columnas A–P",
+        "missing_paste_bk": "Paso 2: columna BK (Activity Report Status)",
+        "missing_paste_load": "Cargar pegado",
         "missing_help": (
             "Calcula la lista de Missing BOLs (excluye BRENNTAG, exige \"?\" en Commodity, "
             "excluye Diverted/Duplicate) y detecta duplicados/BOLs nuevos comparando "
@@ -172,12 +204,26 @@ TEXT = {
         "review_validate": "Validar archivo",
         "review_row_validation": "Validación guiada por BOL",
         "review_row": "BOL {row}",
+        "review_railcar_id": "Railcar ID",
+        "review_railcar_number": "Railcar Number",
+        "review_railcar_invalid": "Railcar ID debe ser 4 letras y Railcar Number 1–6 dígitos (ej. GATX 718540).",
         "review_supplier": "Supplier",
         "review_commodity": "Commodity",
+        "review_tracking_source": "Datos prioritarios del Missing BOL: **{supplier} / {commodity}**.",
+        "review_commodity_clean": "El Commodity del Tracking Log contiene `?`. Elige o escribe el Commodity confirmado sin `?`.",
         "review_bol_number": "BOL number",
+        "review_seals": "Seal Numbers",
+        "review_search_matches": "Buscar Missing BOLs / duplicados",
+        "review_search_done": "Búsqueda actualizada para toda la sesión.",
+        "review_false_positive": "No es duplicado (falso positivo)",
+        "review_false_positive_done": "Esta coincidencia fue ignorada; se volvió a clasificar la sesión.",
+        "review_add_bol": "Agregar otro BOL a este archivo",
+        "review_manual_added": "Se agregó un BOL manual pendiente de validación.",
         "review_quantity": "NET quantity",
         "review_manual_value": "Escribir otro valor",
         "review_apply_all": "Aplicar Supplier + Commodity a todos los BOLs de este archivo",
+        "review_mark_invalid": "Marcar este New BOL como no válido",
+        "review_invalid_info": "Este BOL se incluirá como Invalid en resultados y no consumirá un Entry #.",
         "review_confirm_row": "Confirmar este BOL",
         "review_row_confirmed": "BOL confirmado.",
         "review_duplicate_skip": "Confirmar duplicado y omitir documento",
@@ -186,6 +232,8 @@ TEXT = {
         "review_validate_blocked": "Resuelve los pendientes o confirma el duplicado antes de validar.",
         "review_prev_file": "Archivo anterior",
         "review_next_file": "Siguiente archivo",
+        "review_continue_file": "Continuar al siguiente archivo",
+        "review_finish_files": "Terminar revisión de archivos",
         "review_next_blocked": "Valida este archivo antes de continuar.",
         "review_save_title": "Guardar PDF renombrado",
         "review_save_suffix": "Sufijo del nombre",
@@ -197,22 +245,23 @@ TEXT = {
         "review_save_to_folder": "Guardar en carpeta local",
         "review_save_folder_ok": "Guardado en `{path}`.",
         "review_save_folder_error": "No se pudo guardar en la carpeta: {error}",
-        "review_complete": "Revisión completa. El reporte final está en la sección 5.",
+        "review_complete": "Revisión completa. Genera los resultados para continuar al paso 4.",
         "review_finalize": "Generar reporte final",
-        "missing_report_title": "4. Reporte de Missing BOLs",
+        "missing_report_title": "Reporte de Missing BOLs",
         "missing_report_empty": "Sube el Tracking Log en la sección 2 para generar este reporte.",
         "missing_report_count": "{count} BOLs faltantes (de {total} filas del Tracking Log).",
         "missing_report_preview": "Vista previa del reporte",
         "missing_report_download_excel": "Descargar Excel (MISSING.xlsx)",
         "missing_report_copy": "Copiar al portapapeles",
-        "results_title": "5. Resultados finales", "no_results": "Aún no hay resultados. Completa la revisión de archivos.",
+        "results_title": "4. Resultados finales", "no_results": "Aún no hay resultados. Completa la revisión de archivos.",
         "results_waiting_review": "Termina de validar todos los PDFs en la sección 3 para ver el reporte final.",
         "qty_alert": "{count} BOL(s) no tienen una cantidad NET identificada en LB ni GAL. Revisa las filas marcadas en Quantity Alert.",
         "still_missing_alert": "{count} BOL(s) siguen faltando: aún no se ha encontrado su BOL.",
         "duplicate_alert": "{count} BOL(s) fueron marcados como posible Duplicate. Revísalos en Tracking Status / Notes antes de exportar.",
         "new_alert": "{count} BOL(s) fueron marcados como New con un Entry # asignado automáticamente.",
+        "invalid_alert": "{count} BOL(s) fueron marcados como no válidos y no consumieron Entry #.",
         "order_mode_label": "Ordenar por",
-        "order_mode_status": "Estado (Missing → Nuevos → Duplicados)",
+        "order_mode_status": "Estado (Missing → Nuevos → Duplicados → No válidos)",
         "order_mode_upload": "Orden de carga",
         "order_mode_entry": "Entry #",
         "tracking_filter_label": "Filtrar por estado de seguimiento",
@@ -220,6 +269,7 @@ TEXT = {
         "tag_solved": "Resueltos",
         "tag_new": "Nuevos",
         "tag_duplicate": "Duplicados",
+        "tag_invalid": "No válidos",
         "validation_filter_label": "Filtrar por estado de validación",
         "validation_needs": "Necesitan validación (sin match de catálogo / intervención manual)",
         "validation_ok": "Ya validados (con match de catálogo)",
@@ -236,7 +286,7 @@ TEXT = {
         "copy": "Copiar al portapapeles", "copied": "Copiado (TSV). Pégalo en Excel con Cmd/Ctrl+V.",
         "copy_error": "No se pudo escribir al portapapeles ({error}). Usa el área de texto de abajo: selecciona todo y copia.",
         "tsv_manual": "TSV para copiar manualmente",
-        "intro": "Analiza Bills of Lading en PDF, cruza suppliers/commodities del catálogo y exporta los resultados.",
+        "intro": "Completa cada paso: Tracking Log, análisis de BOLs, revisión y resultados.",
     },
     "en": {
         "session": "LLM Session", "provider": "Provider", "model": "Model",
@@ -249,17 +299,41 @@ TEXT = {
         "llm_saved": "Configuration saved; the API key is in macOS Keychain.",
         "llm_cleared": "Saved LLM configuration cleared.",
         "llm_save_error": "Could not save configuration: {error}",
-        "cache_note": "The catalog is cached in `data/catalog.json` until you update it.",
-        "catalog_title": "1. Supplier / Commodity / Shipper Catalog",
+        "cache_note": "The catalog cache changes only when you confirm it in step 1.",
+        "step_1": "1. Tracking Log",
+        "step_2": "2. BOLs",
+        "step_3": "3. Review",
+        "step_4": "4. Results",
+        "setup_title": "1. Tracking Log and catalog",
+        "setup_help": "Load the required Tracking Log. The app will build the active catalog from unique Supplier + Commodity pairs, excluding commodities containing `?`.",
+        "tracking_required": "Load the Tracking Log to unlock the next steps.",
+        "tracking_ready": "Tracking Log and active catalog are ready.",
+        "setup_summary": "**{total}** valid rows · **{missing_count}** Missing BOLs · next Entry # **{next_entry}** · **{catalog_count}** catalog combinations",
+        "catalog_replace_cache": "Replace cached catalog",
+        "catalog_cache_replaced": "Cached catalog replaced with {count} combinations.",
+        "catalog_empty_tracking": "The Tracking Log produced no valid Supplier + Commodity pairs without `?`.",
+        "continue_bols": "Continue to BOL upload",
+        "catalog_title": "Supplier / Commodity / Shipper Catalog",
         "catalog_help": "Upload an Excel or CSV with columns A=Supplier, B=Commodity, C=Shipper. It remains cached until replaced.",
         "catalog_upload": "Catalog file", "catalog_clear": "Clear catalog",
         "catalog_cleared": "Catalog cleared.", "catalog_loaded": "Catalog loaded: {count} rows saved in cache.",
         "catalog_error": "Could not read the catalog: {error}", "catalog_active": "**Active catalog:** {count} rows",
         "catalog_preview": "Catalog preview", "catalog_csv": "Export catalog CSV",
         "catalog_excel": "Export catalog Excel", "catalog_empty": "No cached catalog. Upload one before analyzing PDFs.",
-        "analysis_title": "2. Analyze BOL PDFs", "missing_config": "Missing configuration: {items}.",
+        "analysis_title": "2. Upload and analyze BOLs", "missing_config": "Missing configuration: {items}.",
         "catalog_word": "catalog", "pdf_upload": "Bill of Lading PDF(s)",
-        "missing_upload": "Tracking Log (optional Excel)",
+        "missing_upload": "Tracking Log (Excel)",
+        "missing_input_mode": "How to load the Tracking Log",
+        "missing_mode_upload": "Upload file",
+        "missing_mode_paste": "Paste from Excel",
+        "missing_paste_help": (
+            "Step 1: copy columns A–P from the Tracking Log (include the header) and paste below. "
+            "Step 2: copy only column BK (Activity Report Status, same number of rows) and paste. "
+            "Then click Load paste."
+        ),
+        "missing_paste_ap": "Step 1: columns A–P",
+        "missing_paste_bk": "Step 2: column BK (Activity Report Status)",
+        "missing_paste_load": "Load paste",
         "missing_help": (
             "Computes the Missing BOLs list (excludes BRENNTAG, requires \"?\" in Commodity, "
             "excludes Diverted/Duplicate) and detects duplicate/new BOLs by comparing "
@@ -316,12 +390,26 @@ TEXT = {
         "review_validate": "Validate file",
         "review_row_validation": "Guided validation by BOL",
         "review_row": "BOL {row}",
+        "review_railcar_id": "Railcar ID",
+        "review_railcar_number": "Railcar Number",
+        "review_railcar_invalid": "Railcar ID must be 4 letters and Railcar Number 1–6 digits (e.g. GATX 718540).",
         "review_supplier": "Supplier",
         "review_commodity": "Commodity",
+        "review_tracking_source": "First-party Missing BOL values: **{supplier} / {commodity}**.",
+        "review_commodity_clean": "The Tracking Log Commodity contains `?`. Choose or enter the confirmed Commodity without `?`.",
         "review_bol_number": "BOL number",
+        "review_seals": "Seal Numbers",
+        "review_search_matches": "Search Missing BOLs / duplicates",
+        "review_search_done": "Search updated across the session.",
+        "review_false_positive": "Not a duplicate (false positive)",
+        "review_false_positive_done": "This match was ignored and the session was reclassified.",
+        "review_add_bol": "Add another BOL to this file",
+        "review_manual_added": "A manual BOL was added and requires validation.",
         "review_quantity": "NET quantity",
         "review_manual_value": "Enter another value",
         "review_apply_all": "Apply Supplier + Commodity to all BOLs in this file",
+        "review_mark_invalid": "Mark this New BOL as invalid",
+        "review_invalid_info": "This BOL will appear as Invalid in final results and will not consume an Entry #.",
         "review_confirm_row": "Confirm this BOL",
         "review_row_confirmed": "BOL confirmed.",
         "review_duplicate_skip": "Confirm duplicate and skip document",
@@ -330,6 +418,8 @@ TEXT = {
         "review_validate_blocked": "Resolve open dependencies or confirm the duplicate before validating.",
         "review_prev_file": "Previous file",
         "review_next_file": "Next file",
+        "review_continue_file": "Continue to next file",
+        "review_finish_files": "Finish file review",
         "review_next_blocked": "Validate this file before continuing.",
         "review_save_title": "Save renamed PDF",
         "review_save_suffix": "Filename suffix",
@@ -341,22 +431,23 @@ TEXT = {
         "review_save_to_folder": "Save to local folder",
         "review_save_folder_ok": "Saved to `{path}`.",
         "review_save_folder_error": "Could not save to folder: {error}",
-        "review_complete": "Review complete. The final report is in section 5.",
+        "review_complete": "Review complete. Generate results to continue to step 4.",
         "review_finalize": "Generate final report",
-        "missing_report_title": "4. Missing BOLs Report",
+        "missing_report_title": "Missing BOLs Report",
         "missing_report_empty": "Upload the Tracking Log in section 2 to generate this report.",
         "missing_report_count": "{count} missing BOLs (out of {total} Tracking Log rows).",
         "missing_report_preview": "Report preview",
         "missing_report_download_excel": "Download Excel (MISSING.xlsx)",
         "missing_report_copy": "Copy to clipboard",
-        "results_title": "5. Final results", "no_results": "No results yet. Complete the file review.",
+        "results_title": "4. Final results", "no_results": "No results yet. Complete the file review.",
         "results_waiting_review": "Finish validating all PDFs in section 3 to see the final report.",
         "qty_alert": "{count} BOL(s) do not have a NET quantity identified in LB or GAL. Review rows marked in Quantity Alert.",
         "still_missing_alert": "{count} BOL(s) are still missing: no matching BOL has been found yet.",
         "duplicate_alert": "{count} BOL(s) were flagged as possible Duplicate. Review them in Tracking Status / Notes before exporting.",
         "new_alert": "{count} BOL(s) were flagged as New with an automatically assigned Entry #.",
+        "invalid_alert": "{count} BOL(s) were marked Invalid and did not consume an Entry #.",
         "order_mode_label": "Order by",
-        "order_mode_status": "Status (Missing → New → Duplicates)",
+        "order_mode_status": "Status (Missing → New → Duplicates → Invalid)",
         "order_mode_upload": "Upload order",
         "order_mode_entry": "Entry #",
         "tracking_filter_label": "Filter by tracking status",
@@ -364,6 +455,7 @@ TEXT = {
         "tag_solved": "Solved",
         "tag_new": "New",
         "tag_duplicate": "Duplicates",
+        "tag_invalid": "Invalid",
         "validation_filter_label": "Filter by validation status",
         "validation_needs": "Needs validation (no catalog match / manual intervention)",
         "validation_ok": "Already validated (catalog match found)",
@@ -380,7 +472,7 @@ TEXT = {
         "copy": "Copy to clipboard", "copied": "Copied (TSV). Paste into Excel with Cmd/Ctrl+V.",
         "copy_error": "Could not write to the clipboard ({error}). Use the text area below: select all and copy.",
         "tsv_manual": "TSV for manual copy",
-        "intro": "Analyze Bills of Lading PDFs, match suppliers/commodities against the catalog, and export results.",
+        "intro": "Complete each step: Tracking Log, BOL analysis, review, and results.",
     },
 }
 
@@ -417,6 +509,10 @@ def init_state() -> None:
         st.session_state.show_tsv_fallback = False
     if "tracking_log" not in st.session_state:
         st.session_state.tracking_log = None
+    if "tracking_log_signature" not in st.session_state:
+        st.session_state.tracking_log_signature = ""
+    if "ui_step" not in st.session_state:
+        st.session_state.ui_step = 1
     if "bol_preferences" not in st.session_state:
         st.session_state.bol_preferences = {}
     if "results_version" not in st.session_state:
@@ -455,6 +551,10 @@ def init_state() -> None:
         st.session_state.next_upload_order = 0
     if "review_confirmed_rows" not in st.session_state:
         st.session_state.review_confirmed_rows = {}
+    if "duplicate_overrides" not in st.session_state:
+        st.session_state.duplicate_overrides = set()
+    if "review_duplicate_confirmed" not in st.session_state:
+        st.session_state.review_duplicate_confirmed = set()
 
 
 @st.cache_data(show_spinner=False)
@@ -492,6 +592,7 @@ def _renamed_pdf_filename(entries: str | list[str], suffix: str) -> str:
 
 
 def finalize_review_results() -> None:
+    _reclassify_all_reviews()
     parts: list[pd.DataFrame] = []
     for item in st.session_state.review_queue:
         name = item["source_file"]
@@ -507,6 +608,7 @@ def finalize_review_results() -> None:
     st.session_state.results = combined
     st.session_state.results_version += 1
     st.session_state.review_complete = True
+    st.session_state.ui_step = 4
     st.session_state.show_tsv_fallback = False
     st.session_state.clipboard_tsv = ""
 
@@ -526,6 +628,75 @@ def _store_current_review_df(edited: pd.DataFrame) -> None:
     if item is None:
         return
     st.session_state.review_results[item["source_file"]] = edited.reset_index(drop=True)
+
+
+def _reclassify_all_reviews() -> None:
+    if st.session_state.tracking_log is None:
+        _resequence_new_entries()
+        return
+    st.session_state.review_results = reclassify_session(
+        st.session_state.review_queue,
+        st.session_state.review_results,
+        st.session_state.tracking_log,
+        set(st.session_state.duplicate_overrides),
+    )
+    new_count = sum(
+        int((frame["Tracking Status"].astype(str) == STATUS_NEW).sum())
+        for frame in st.session_state.review_results.values()
+        if "Tracking Status" in frame.columns
+    )
+    start = int(st.session_state.tracking_log.max_entry if st.session_state.tracking_log else 0)
+    st.session_state.entry_counter = EntryCounter(start + new_count)
+
+
+def _reset_analysis_state() -> None:
+    """Clear analysis/review outputs while preserving LLM and Tracking Log setup."""
+    st.session_state.pending_files = []
+    st.session_state.pending_file_index = 0
+    st.session_state.pipeline_status = "idle"
+    st.session_state.entry_counter = None
+    st.session_state.next_upload_order = 0
+    st.session_state.review_queue = []
+    st.session_state.review_results = {}
+    st.session_state.review_validated = set()
+    st.session_state.review_confirmed_rows = {}
+    st.session_state.review_index = 0
+    st.session_state.review_page = 0
+    st.session_state.review_zoom = 1.5
+    st.session_state.review_dup_confirmed = {}
+    st.session_state.duplicate_overrides = set()
+    st.session_state.review_duplicate_confirmed = set()
+    st.session_state.review_complete = False
+    st.session_state.results = pd.DataFrame(columns=RESULT_COLUMNS)
+    st.session_state.results_version += 1
+    st.session_state.show_tsv_fallback = False
+    st.session_state.clipboard_tsv = ""
+
+
+def _tracking_signature(tracking_log) -> str:
+    reference = tracking_log.reference
+    if reference.empty:
+        return "empty"
+    columns = [
+        column
+        for column in ("Entry #", "Railcar ID", "Railcar Number", "Railcar Supplier", "Commodity")
+        if column in reference.columns
+    ]
+    hashes = pd.util.hash_pandas_object(reference[columns].fillna(""), index=True)
+    return str(int(hashes.sum()))
+
+
+def _activate_tracking_log(tracking_log) -> None:
+    """Install a Tracking Log and its derived in-memory catalog."""
+    signature = _tracking_signature(tracking_log)
+    previous = str(st.session_state.tracking_log_signature or "")
+    if previous and previous != signature and (
+        st.session_state.pending_files or st.session_state.review_queue
+    ):
+        _reset_analysis_state()
+    st.session_state.tracking_log = tracking_log
+    st.session_state.tracking_log_signature = signature
+    st.session_state.catalog = catalog_from_tracking_reference(tracking_log.reference)
 
 
 def render_sidebar() -> None:
@@ -595,62 +766,119 @@ def render_sidebar() -> None:
         st.caption(t("cache_note"))
 
 
-def render_catalog_section() -> None:
-    st.subheader(t("catalog_title"))
-    st.caption(t("catalog_help"))
+def render_tracking_setup_section() -> None:
+    st.subheader(t("setup_title"))
+    st.caption(t("setup_help"))
 
-    col_a, col_b = st.columns([3, 1])
-    with col_a:
-        catalog_file = st.file_uploader(
-            t("catalog_upload"),
-            type=["xlsx", "xls", "csv"],
-            key="catalog_uploader",
+    input_mode = st.radio(
+        t("missing_input_mode"),
+        options=["upload", "paste"],
+        format_func=lambda mode: t(
+            "missing_mode_upload" if mode == "upload" else "missing_mode_paste"
+        ),
+        horizontal=True,
+        key="tracking_log_input_mode",
+    )
+
+    loaded_now = False
+    if input_mode == "upload":
+        missing_file = st.file_uploader(
+            t("missing_upload"),
+            type=["xlsx", "xls"],
+            key="tracking_log_uploader",
+            help=t("missing_help"),
         )
-    with col_b:
-        st.write("")
-        st.write("")
-        if st.button(t("catalog_clear"), use_container_width=True):
-            clear_cached_catalog()
-            st.session_state.catalog = None
-            st.success(t("catalog_cleared"))
-            st.rerun()
+        if missing_file is not None:
+            try:
+                missing_file.seek(0)
+                _activate_tracking_log(load_tracking_log(missing_file))
+                loaded_now = True
+            except Exception as exc:  # noqa: BLE001
+                st.error(t("missing_error", error=exc))
+    else:
+        st.caption(t("missing_paste_help"))
+        ap_text = st.text_area(
+            t("missing_paste_ap"),
+            height=160,
+            key="tracking_log_paste_ap",
+        )
+        bk_text = st.text_area(
+            t("missing_paste_bk"),
+            height=120,
+            key="tracking_log_paste_bk",
+        )
+        paste_ready = bool(str(ap_text or "").strip()) and bool(
+            str(bk_text or "").strip()
+        )
+        if st.button(
+            t("missing_paste_load"),
+            disabled=not paste_ready,
+            key="tracking_log_paste_load",
+        ):
+            try:
+                _activate_tracking_log(load_tracking_log_from_paste(ap_text, bk_text))
+                loaded_now = True
+            except Exception as exc:  # noqa: BLE001
+                st.error(t("missing_error", error=exc))
 
-    if catalog_file is not None:
-        try:
-            catalog_file.seek(0)
-            df = load_catalog(catalog_file, catalog_file.name)
-            save_catalog(df)
-            st.session_state.catalog = df
-            st.success(t("catalog_loaded", count=len(df)))
-        except Exception as exc:  # noqa: BLE001
-            st.error(t("catalog_error", error=exc))
-
+    tracking_log = st.session_state.tracking_log
     catalog = st.session_state.catalog
+    if tracking_log is None:
+        st.info(t("tracking_required"))
+        return
+
+    if loaded_now:
+        st.success(t("tracking_ready"))
+    st.write(
+        t(
+            "setup_summary",
+            total=len(tracking_log.reference),
+            missing_count=len(tracking_log.missing),
+            next_entry=int(tracking_log.max_entry) + 1,
+            catalog_count=len(catalog) if catalog is not None else 0,
+        )
+    )
+
     if catalog is not None and not catalog.empty:
-        st.write(t("catalog_active", count=len(catalog)))
         with st.expander(t("catalog_preview"), expanded=False):
             st.dataframe(catalog, use_container_width=True)
-        csv_data = catalog.to_csv(index=False).encode("utf-8-sig")
-        xlsx_data = catalog_to_excel_bytes(catalog)
-        export_a, export_b = st.columns(2)
-        with export_a:
+        cache_col, csv_col, xlsx_col = st.columns(3)
+        with cache_col:
+            if st.button(
+                t("catalog_replace_cache"),
+                type="primary",
+                use_container_width=True,
+                key="catalog_replace_cache_btn",
+            ):
+                save_catalog(catalog)
+                st.success(t("catalog_cache_replaced", count=len(catalog)))
+        with csv_col:
             st.download_button(
                 t("catalog_csv"),
-                data=csv_data,
+                data=catalog.to_csv(index=False).encode("utf-8-sig"),
                 file_name="bol_catalog.csv",
                 mime="text/csv",
                 use_container_width=True,
             )
-        with export_b:
+        with xlsx_col:
             st.download_button(
                 t("catalog_excel"),
-                data=xlsx_data,
+                data=catalog_to_excel_bytes(catalog),
                 file_name="bol_catalog.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
             )
     else:
-        st.info(t("catalog_empty"))
+        st.error(t("catalog_empty_tracking"))
+
+    if st.button(
+        t("continue_bols"),
+        type="primary",
+        disabled=catalog is None or catalog.empty,
+        key="continue_to_bols",
+    ):
+        st.session_state.ui_step = 2
+        st.rerun()
 
 
 def analyze_next_pending_file() -> bool:
@@ -704,6 +932,11 @@ def analyze_next_pending_file() -> bool:
                 frame = frame.copy()
                 start = int(st.session_state.next_upload_order)
                 frame["_Upload Order"] = range(start, start + len(frame))
+                frame["_Row ID"] = [
+                    f"{item['source_file']}:{upload_order}"
+                    for upload_order in range(start, start + len(frame))
+                ]
+                frame["_Match Fingerprint"] = ""
                 st.session_state.next_upload_order = start + len(frame)
                 try:
                     page_count = pdf_page_count(pdf_bytes)
@@ -713,11 +946,13 @@ def analyze_next_pending_file() -> bool:
                     "source_file": item["source_file"],
                     "pdf_bytes": pdf_bytes,
                     "page_count": page_count,
+                    "pdf_text": extraction.text,
                 }
                 st.session_state.review_queue.append(review_item)
                 st.session_state.review_results[item["source_file"]] = frame.reset_index(
                     drop=True
                 )
+                _reclassify_all_reviews()
                 st.session_state.review_index = len(st.session_state.review_queue) - 1
                 st.session_state.pending_file_index += 1
                 st.session_state.pipeline_status = "reviewing"
@@ -732,9 +967,38 @@ def analyze_next_pending_file() -> bool:
     return False
 
 
+def _resequence_new_entries() -> None:
+    """Compact valid New BOL Entry numbers; Invalid rows consume no number."""
+    tracking_log = st.session_state.tracking_log
+    next_entry = int(tracking_log.max_entry if tracking_log else 0)
+    for item in st.session_state.review_queue:
+        frame = st.session_state.review_results.get(item["source_file"])
+        if frame is None:
+            continue
+        for row_index in frame.index:
+            status = str(frame.at[row_index, "Tracking Status"] or "")
+            if status == STATUS_INVALID:
+                frame.at[row_index, "Entry #"] = ""
+            elif status == STATUS_NEW:
+                next_entry += 1
+                frame.at[row_index, "Entry #"] = str(next_entry)
+        st.session_state.review_results[item["source_file"]] = frame
+    st.session_state.entry_counter = EntryCounter(next_entry)
+
+
 def complete_current_file(source_file: str) -> None:
-    """Mark the current file complete, then analyze the next pending PDF."""
+    """Mark the current file validated but keep it visible for download."""
+    _resequence_new_entries()
     st.session_state.review_validated.add(source_file)
+
+
+def advance_after_validated() -> None:
+    """Advance only after the user has had a chance to download the validated PDF."""
+    _resequence_new_entries()
+    if st.session_state.review_index < len(st.session_state.review_queue) - 1:
+        st.session_state.review_index += 1
+        st.session_state.review_page = 0
+        return
     if st.session_state.pending_file_index < len(st.session_state.pending_files):
         analyze_next_pending_file()
     else:
@@ -744,15 +1008,19 @@ def complete_current_file(source_file: str) -> None:
 def render_analysis_section() -> None:
     st.subheader(t("analysis_title"))
     catalog = st.session_state.catalog
+    tracking_log = st.session_state.tracking_log
     api_ready = bool(st.session_state.api_key)
     catalog_ready = catalog is not None and not catalog.empty
+    tracking_ready = tracking_log is not None
 
-    if not api_ready or not catalog_ready:
+    if not api_ready or not catalog_ready or not tracking_ready:
         missing = []
         if not api_ready:
             missing.append("API token")
         if not catalog_ready:
             missing.append(t("catalog_word"))
+        if not tracking_ready:
+            missing.append("Tracking Log")
         st.warning(t("missing_config", items=", ".join(missing)))
 
     pdf_files = st.file_uploader(
@@ -762,59 +1030,23 @@ def render_analysis_section() -> None:
         key="pdf_uploader",
     )
 
-    missing_file = st.file_uploader(
-        t("missing_upload"),
-        type=["xlsx", "xls"],
-        key="tracking_log_uploader",
-        help=t("missing_help"),
-    )
-    if missing_file is not None:
-        try:
-            missing_file.seek(0)
-            tracking_log = load_tracking_log(missing_file)
-            st.session_state.tracking_log = tracking_log
-            st.caption(t(
-                "missing_loaded",
-                missing_count=len(tracking_log.missing),
-                total=len(tracking_log.reference),
-                next_entry=int(tracking_log.max_entry) + 1,
-            ))
-        except Exception as exc:  # noqa: BLE001
-            st.session_state.tracking_log = None
-            st.error(t("missing_error", error=exc))
-
     if st.button(
         t("analyze"),
         type="primary",
-        disabled=not (api_ready and catalog_ready and pdf_files),
+        disabled=not (api_ready and catalog_ready and tracking_ready and pdf_files),
     ):
-        tracking_log = st.session_state.tracking_log
         pending_files = []
         for pdf in pdf_files:
             pdf.seek(0)
             pending_files.append(
                 {"source_file": pdf.name, "pdf_bytes": pdf.read()}
             )
+        _reset_analysis_state()
         st.session_state.pending_files = pending_files
-        st.session_state.pending_file_index = 0
-        st.session_state.pipeline_status = "idle"
         st.session_state.entry_counter = EntryCounter(
-            tracking_log.max_entry if tracking_log else 0.0
+            tracking_log.max_entry
         )
-        st.session_state.next_upload_order = 0
-        st.session_state.review_queue = []
-        st.session_state.review_results = {}
-        st.session_state.review_validated = set()
-        st.session_state.review_confirmed_rows = {}
-        st.session_state.review_index = 0
-        st.session_state.review_page = 0
-        st.session_state.review_zoom = 1.5
-        st.session_state.review_dup_confirmed = {}
-        st.session_state.review_complete = False
-        st.session_state.results = pd.DataFrame(columns=RESULT_COLUMNS)
-        st.session_state.results_version += 1
-        st.session_state.show_tsv_fallback = False
-        st.session_state.clipboard_tsv = ""
+        st.session_state.ui_step = 3
         if analyze_next_pending_file():
             st.rerun()
 
@@ -858,15 +1090,95 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
     confirmed = set(st.session_state.review_confirmed_rows.get(source_file, []))
     catalog = st.session_state.catalog
     catalog_suppliers = suppliers_in_catalog(catalog)
+    apply_all_available = (
+        sum(
+            str(row.get("Tracking Status") or "")
+            not in (STATUS_DUPLICATE, STATUS_INVALID)
+            for _, row in edited.iterrows()
+        )
+        > 1
+    )
 
     for idx, row in edited.iterrows():
-        if str(row.get("Tracking Status") or "") == STATUS_DUPLICATE:
-            continue
         is_confirmed = int(idx) in confirmed
         with st.expander(
             t("review_row", row=int(idx) + 1),
             expanded=not is_confirmed,
         ):
+            status = str(row.get("Tracking Status") or "")
+            if status in (STATUS_NEW, STATUS_INVALID):
+                invalid = st.checkbox(
+                    t("review_mark_invalid"),
+                    value=bool(row.get("_Invalid BOL")) or status == STATUS_INVALID,
+                    key=f"guided_invalid_{source_file}_{idx}",
+                )
+                currently_invalid = status == STATUS_INVALID
+                if invalid != currently_invalid:
+                    edited.at[idx, "_Invalid BOL"] = invalid
+                    edited.at[idx, "Tracking Status"] = (
+                        STATUS_INVALID if invalid else STATUS_NEW
+                    )
+                    notes = str(edited.at[idx, "Notes"] or "")
+                    invalid_note = " BOL marcado como no válido."
+                    if invalid:
+                        edited.at[idx, "Entry #"] = ""
+                        if invalid_note.strip() not in notes:
+                            edited.at[idx, "Notes"] = (notes + invalid_note).strip()
+                        confirmed.discard(int(idx))
+                    else:
+                        edited.at[idx, "Notes"] = notes.replace(
+                            invalid_note.strip(), ""
+                        ).strip()
+                    st.session_state.review_confirmed_rows[source_file] = sorted(
+                        confirmed
+                    )
+                    _store_current_review_df(edited)
+                    _reclassify_all_reviews()
+                    st.session_state.results_version += 1
+                    st.rerun()
+                if invalid:
+                    st.warning(t("review_invalid_info"))
+                    continue
+
+            if str(row.get("Tracking Status") or "") == STATUS_SOLVED:
+                st.info(
+                    t(
+                        "review_tracking_source",
+                        supplier=str(row.get("Railcar Supplier") or "").strip(),
+                        commodity=str(row.get("Commodity") or "").strip(),
+                    )
+                )
+            current_id = str(row.get("Railcar ID") or "").strip()
+            current_number = str(row.get("Railcar Number") or "").strip()
+            id_values = [current_id] if current_id else []
+            number_values = [current_number] if current_number else []
+            for _, other in edited.iterrows():
+                other_id = str(other.get("Railcar ID") or "").strip()
+                other_number = str(other.get("Railcar Number") or "").strip()
+                if other_id:
+                    id_values.append(other_id)
+                if other_number:
+                    number_values.append(other_number)
+            id_values = list(dict.fromkeys(id_values)) or [""]
+            number_values = list(dict.fromkeys(number_values)) or [""]
+            col_id, col_num = st.columns(2)
+            with col_id:
+                railcar_id = st.selectbox(
+                    t("review_railcar_id"),
+                    id_values,
+                    index=0,
+                    accept_new_options=True,
+                    key=f"guided_railcar_id_{source_file}_{idx}",
+                ) or ""
+            with col_num:
+                railcar_number = st.selectbox(
+                    t("review_railcar_number"),
+                    number_values,
+                    index=0,
+                    accept_new_options=True,
+                    key=f"guided_railcar_number_{source_file}_{idx}",
+                ) or ""
+
             current_supplier = str(row.get("Railcar Supplier") or "").strip()
             supplier_options = list(
                 dict.fromkeys(
@@ -914,6 +1226,36 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                 accept_new_options=True,
                 key=f"guided_bol_{source_file}_{idx}",
             ) or ""
+            seals = st.text_input(
+                t("review_seals"),
+                value=str(row.get("Seal Numbers") or "").strip(),
+                key=f"guided_seals_{source_file}_{idx}",
+                help="73335, 73336, 73337 · 73335-73338",
+            )
+
+            if st.button(
+                t("review_search_matches"),
+                key=f"guided_search_{source_file}_{idx}",
+            ):
+                car_id, car_num = normalize_railcar_fields(
+                    railcar_id, railcar_number
+                )
+                if not railcar_fields_valid(car_id, car_num):
+                    st.error(t("review_railcar_invalid"))
+                else:
+                    edited.at[idx, "Railcar ID"] = car_id
+                    edited.at[idx, "Railcar Number"] = car_num
+                    edited.at[idx, "Supplier's BOL"] = str(bol_number).strip()
+                    edited.at[idx, "Seal Numbers"] = normalize_seal_numbers(seals)
+                    confirmed.discard(int(idx))
+                    st.session_state.review_confirmed_rows[source_file] = sorted(
+                        confirmed
+                    )
+                    _store_current_review_df(edited)
+                    _reclassify_all_reviews()
+                    st.session_state.results_version += 1
+                    st.success(t("review_search_done"))
+                    st.rerun()
 
             quantity_options = _load_json_options(row.get("_Quantity Options"))
             quantity_labels: list[str] = []
@@ -940,10 +1282,12 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                 accept_new_options=True,
                 key=f"guided_quantity_{source_file}_{idx}",
             ) or ""
-            apply_all = st.checkbox(
-                t("review_apply_all"),
-                key=f"guided_apply_all_{source_file}_{idx}",
-            )
+            apply_all = False
+            if apply_all_available:
+                apply_all = st.checkbox(
+                    t("review_apply_all"),
+                    key=f"guided_apply_all_{source_file}_{idx}",
+                )
 
             if st.button(
                 t("review_confirm_row"),
@@ -953,7 +1297,14 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                 quantity = normalize_quantity_value(
                     quantity_by_label.get(quantity_choice, quantity_choice)
                 )
-                if not all(
+                car_id, car_num = normalize_railcar_fields(
+                    railcar_id, railcar_number
+                )
+                if not railcar_fields_valid(car_id, car_num):
+                    st.error(t("review_railcar_invalid"))
+                elif "?" in str(commodity):
+                    st.error(t("review_commodity_clean"))
+                elif not all(
                     str(value).strip()
                     for value in (supplier, commodity, bol_number, quantity)
                 ):
@@ -963,7 +1314,6 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                     updated_catalog = add_catalog_record(
                         catalog, supplier, commodity, shipper
                     )
-                    save_catalog(updated_catalog)
                     st.session_state.catalog = updated_catalog
                     catalog = updated_catalog
 
@@ -972,7 +1322,7 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                             other_idx
                             for other_idx, other in edited.iterrows()
                             if str(other.get("Tracking Status") or "")
-                            != STATUS_DUPLICATE
+                            not in (STATUS_DUPLICATE, STATUS_INVALID)
                         ]
                         if apply_all
                         else [idx]
@@ -996,7 +1346,13 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                                 target_idx, "_Shipper Choice Required"
                             ] = True
 
+                    edited.at[idx, "Railcar ID"] = car_id
+                    edited.at[idx, "Railcar Number"] = car_num
+                    edited.at[idx, "Notes"] = clear_invalid_railcar_note(
+                        edited.at[idx, "Notes"]
+                    )
                     edited.at[idx, "Supplier's BOL"] = str(bol_number).strip()
+                    edited.at[idx, "Seal Numbers"] = normalize_seal_numbers(seals)
                     edited.at[idx, "Shipped QTY (NET)"] = quantity
                     edited.at[idx, "Quantity Alert"] = ""
                     edited.at[idx, "_BOL Choice Required"] = False
@@ -1006,6 +1362,8 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
                         confirmed
                     )
                     _store_current_review_df(edited)
+                    _reclassify_all_reviews()
+                    st.session_state.results_version += 1
                     st.success(t("review_row_confirmed"))
                     st.rerun()
             if is_confirmed:
@@ -1115,12 +1473,37 @@ def render_review_section() -> None:
                     "_BOL Choice Required",
                     "_Quantity Choice Required",
                     "_Shipper Choice Required",
+                    "_Invalid BOL",
                 ):
                     frame[column] = False
                 elif column == "_Upload Order":
                     frame[column] = 0
                 else:
                     frame[column] = ""
+
+        if st.button(
+            t("review_add_bol"),
+            key=f"review_add_bol_{source_file}",
+            use_container_width=True,
+        ):
+            upload_order = int(st.session_state.next_upload_order)
+            manual = blank_result_row(
+                source_file=source_file,
+                upload_order=upload_order,
+                row_id=f"{source_file}:manual:{upload_order}",
+            )
+            st.session_state.next_upload_order = upload_order + 1
+            frame = pd.concat(
+                [frame, pd.DataFrame([manual], columns=RESULT_COLUMNS)],
+                ignore_index=True,
+            )
+            st.session_state.review_results[source_file] = frame
+            st.session_state.review_validated.discard(source_file)
+            st.session_state.review_complete = False
+            _reclassify_all_reviews()
+            st.session_state.results_version += 1
+            st.success(t("review_manual_added"))
+            st.rerun()
 
         display_cols = [c for c in REVIEW_EDIT_COLUMNS if c in frame.columns]
         edited_view = st.data_editor(
@@ -1132,9 +1515,27 @@ def render_review_section() -> None:
         )
         # Merge edited user-facing cells back into the full frame.
         edited = frame.copy()
+        search_fields = {
+            "Railcar ID",
+            "Railcar Number",
+            "Supplier's BOL",
+            "Seal Numbers",
+        }
+        changed_search_rows: set[int] = set()
         for col in display_cols:
             if col in edited_view.columns:
+                if col in search_fields:
+                    for row_idx in edited.index:
+                        old_value = str(frame.at[row_idx, col] or "").strip()
+                        new_value = str(edited_view.at[row_idx, col] or "").strip()
+                        if old_value != new_value:
+                            changed_search_rows.add(int(row_idx))
                 edited[col] = list(edited_view[col])
+        if "Seal Numbers" in edited.columns:
+            for row_idx in changed_search_rows:
+                edited.at[row_idx, "Seal Numbers"] = normalize_seal_numbers(
+                    edited.at[row_idx, "Seal Numbers"]
+                )
         if "_Shipper Choice Required" in edited.columns and "Shipper" in edited.columns:
             for idx in edited.index:
                 if bool(edited.at[idx, "_Shipper Choice Required"]) and str(
@@ -1142,6 +1543,17 @@ def render_review_section() -> None:
                 ).strip():
                     edited.at[idx, "_Shipper Choice Required"] = False
         _store_current_review_df(edited)
+        if changed_search_rows:
+            confirmed_rows = set(
+                st.session_state.review_confirmed_rows.get(source_file, [])
+            )
+            confirmed_rows.difference_update(changed_search_rows)
+            st.session_state.review_confirmed_rows[source_file] = sorted(
+                confirmed_rows
+            )
+            _reclassify_all_reviews()
+            st.session_state.results_version += 1
+            st.rerun()
         edited = render_guided_validation(source_file, edited)
 
         st.markdown(f"**{t('review_deps')}**")
@@ -1155,46 +1567,60 @@ def render_review_section() -> None:
             for code in actionable + ([DEP_DUPLICATE] if DEP_DUPLICATE in all_deps else []):
                 st.write(f"- {_dep_label(code)}")
 
-        # Status info / duplicate confirm
-        for _, row in edited.iterrows():
+        # Status info and match-specific duplicate decisions.
+        duplicate_confirmed = set(st.session_state.review_duplicate_confirmed)
+        dup_rows: list[int] = []
+        for row_idx, row in edited.iterrows():
             status = str(row.get("Tracking Status") or "")
             entry = str(row.get("Entry #") or "")
             if status == STATUS_DUPLICATE:
+                dup_rows.append(int(row_idx))
                 reason = str(row.get("Duplicate Reason") or row.get("Notes") or "")
                 st.error(t("review_dup_alert", reason=reason or "—"))
+                row_id = str(row.get("_Row ID") or f"{source_file}:{row_idx}")
+                fingerprint = str(
+                    row.get("_Match Fingerprint")
+                    or f"legacy|{row_id}|{reason.casefold()}"
+                )
+                confirmed_duplicate = st.checkbox(
+                    t("review_dup_confirm"),
+                    value=bool(fingerprint and fingerprint in duplicate_confirmed),
+                    key=f"dup_confirm_{row_id}_{fingerprint}",
+                )
+                if fingerprint:
+                    if confirmed_duplicate:
+                        duplicate_confirmed.add(fingerprint)
+                    else:
+                        duplicate_confirmed.discard(fingerprint)
+                if st.button(
+                    t("review_false_positive"),
+                    key=f"dup_false_positive_{row_id}_{fingerprint}",
+                ):
+                    if fingerprint:
+                        st.session_state.duplicate_overrides.add(fingerprint)
+                        duplicate_confirmed.discard(fingerprint)
+                    st.session_state.review_duplicate_confirmed = duplicate_confirmed
+                    _reclassify_all_reviews()
+                    st.session_state.results_version += 1
+                    st.success(t("review_false_positive_done"))
+                    st.rerun()
             elif status == STATUS_NEW:
                 st.info(t("review_new_info", entry=entry or "—"))
             elif status == STATUS_SOLVED:
                 st.success(t("review_solved_info", entry=entry or "—"))
+            elif status == STATUS_INVALID:
+                st.warning(t("review_invalid_info"))
 
-        dup_rows = [
-            idx
-            for idx, row in edited.iterrows()
-            if str(row.get("Tracking Status") or "") == STATUS_DUPLICATE
-        ]
-        dup_confirmed = True
-        if dup_rows:
-            confirm_key = f"dup_confirm_{source_file}"
-            confirmed = st.checkbox(
-                t("review_dup_confirm"),
-                value=bool(st.session_state.review_dup_confirmed.get(source_file)),
-                key=confirm_key,
+        st.session_state.review_duplicate_confirmed = duplicate_confirmed
+        duplicate_fingerprints = {
+            str(
+                edited.at[idx, "_Match Fingerprint"]
+                or f"legacy|{edited.at[idx, '_Row ID'] or f'{source_file}:{idx}'}|"
+                f"{str(edited.at[idx, 'Duplicate Reason']).casefold()}"
             )
-            st.session_state.review_dup_confirmed[source_file] = confirmed
-            dup_confirmed = confirmed
-
-        all_duplicate = len(dup_rows) == len(edited)
-        if all_duplicate and not validated:
-            if st.button(
-                t("review_duplicate_skip"),
-                type="primary",
-                key=f"duplicate_skip_{source_file}",
-            ):
-                _store_current_review_df(edited)
-                st.session_state.review_dup_confirmed[source_file] = True
-                complete_current_file(source_file)
-                st.success(t("review_duplicate_skipped"))
-                st.rerun()
+            for idx in dup_rows
+        }
+        dup_confirmed = duplicate_fingerprints.issubset(duplicate_confirmed)
 
         # Shipper choice when multiple catalog options exist
         if "_Shipper Choice Required" not in edited.columns:
@@ -1243,7 +1669,8 @@ def render_review_section() -> None:
         non_duplicate_indices = [
             int(idx)
             for idx, row in edited.iterrows()
-            if str(row.get("Tracking Status") or "") != STATUS_DUPLICATE
+            if str(row.get("Tracking Status") or "")
+            not in (STATUS_DUPLICATE, STATUS_INVALID)
         ]
         confirmed_rows = set(
             st.session_state.review_confirmed_rows.get(source_file, [])
@@ -1252,7 +1679,8 @@ def render_review_section() -> None:
         deps_ok = all(
             row_dependencies_resolved(row)
             for _, row in edited.iterrows()
-            if str(row.get("Tracking Status") or "") != STATUS_DUPLICATE
+            if str(row.get("Tracking Status") or "")
+            not in (STATUS_DUPLICATE, STATUS_INVALID)
         )
         can_validate = (
             deps_ok and rows_confirmed and dup_confirmed and not validated
@@ -1337,17 +1765,20 @@ def render_review_section() -> None:
                 st.session_state.review_page = 0
                 st.rerun()
         with nav2:
-            next_ok = validated and index < len(queue) - 1
+            has_next = (
+                index < len(queue) - 1
+                or st.session_state.pending_file_index
+                < len(st.session_state.pending_files)
+            )
             if st.button(
-                t("review_next_file"),
+                t("review_continue_file") if has_next else t("review_finish_files"),
                 use_container_width=True,
-                disabled=not next_ok,
+                disabled=not validated,
                 key="review_next_file_btn",
             ):
-                st.session_state.review_index = index + 1
-                st.session_state.review_page = 0
+                advance_after_validated()
                 st.rerun()
-            elif not validated and index < len(queue) - 1:
+            elif not validated:
                 st.caption(t("review_next_blocked"))
 
 
@@ -1427,6 +1858,7 @@ def render_results_section() -> None:
                 "_BOL Choice Required",
                 "_Quantity Choice Required",
                 "_Shipper Choice Required",
+                "_Invalid BOL",
             ):
                 results[column] = False
             elif column == "_Upload Order":
@@ -1503,21 +1935,24 @@ def render_results_section() -> None:
     display_rank = {label: position + 1 for position, label in enumerate(edited.index)}
 
     tracking_status = edited["Tracking Status"].astype(str).str.strip()
-    non_duplicate_mask = tracking_status != STATUS_DUPLICATE
+    actionable_mask = ~tracking_status.isin([STATUS_DUPLICATE, STATUS_INVALID])
     quantity_alerts = edited["Quantity Alert"].astype(str).str.strip()
-    alert_count = int(((quantity_alerts != "") & non_duplicate_mask).sum())
+    alert_count = int(((quantity_alerts != "") & actionable_mask).sum())
     if alert_count:
         st.warning(t("qty_alert", count=alert_count))
 
     still_missing_count = int((tracking_status == STATUS_STILL_MISSING).sum())
     duplicate_count = int((tracking_status == STATUS_DUPLICATE).sum())
     new_count = int((tracking_status == STATUS_NEW).sum())
+    invalid_count = int((tracking_status == STATUS_INVALID).sum())
     if still_missing_count:
         st.warning(t("still_missing_alert", count=still_missing_count))
     if duplicate_count:
         st.warning(t("duplicate_alert", count=duplicate_count))
     if new_count:
         st.info(t("new_alert", count=new_count))
+    if invalid_count:
+        st.info(t("invalid_alert", count=invalid_count))
 
     needs_validation_count = int(
         (
@@ -1526,7 +1961,7 @@ def render_results_section() -> None:
             .str.strip()
             .str.casefold()
             .isin(["unmatched", "partial"])
-            & non_duplicate_mask
+            & actionable_mask
         )
         .sum()
     )
@@ -1650,7 +2085,6 @@ def render_results_section() -> None:
                     updated_catalog = add_catalog_record(
                         st.session_state.catalog, supplier, commodity, shipper
                     )
-                    save_catalog(updated_catalog)
                     st.session_state.catalog = updated_catalog
                     edited.at[selected, "Railcar Supplier"] = supplier.strip()
                     edited.at[selected, "Commodity"] = commodity.strip()
@@ -1709,20 +2143,67 @@ def render_results_section() -> None:
         )
 
 
+def _max_unlocked_step() -> int:
+    if st.session_state.review_complete:
+        return 4
+    if st.session_state.review_queue or st.session_state.pending_files:
+        return 3
+    catalog = st.session_state.catalog
+    if (
+        st.session_state.tracking_log is not None
+        and catalog is not None
+        and not catalog.empty
+    ):
+        return 2
+    return 1
+
+
+def render_stepper() -> int:
+    max_step = _max_unlocked_step()
+    current = int(st.session_state.ui_step)
+    if current > max_step:
+        current = max_step
+    if (
+        current == 1
+        and st.session_state.tracking_log is None
+        and st.session_state.review_queue
+    ):
+        current = 3
+    st.session_state.ui_step = current
+
+    st.progress((current - 1) / 3)
+    columns = st.columns(4)
+    for step, column in enumerate(columns, start=1):
+        with column:
+            if st.button(
+                t(f"step_{step}"),
+                key=f"wizard_step_{step}",
+                type="primary" if step == current else "secondary",
+                disabled=step > max_step,
+                use_container_width=True,
+            ):
+                st.session_state.ui_step = step
+                st.rerun()
+    return current
+
+
 def main() -> None:
     init_state()
     st.title("BOL PDF Analyzer")
     render_sidebar()
     st.write(t("intro"))
-    render_catalog_section()
+    step = render_stepper()
     st.divider()
-    render_analysis_section()
-    st.divider()
-    render_review_section()
-    st.divider()
-    render_missing_bols_report_section()
-    st.divider()
-    render_results_section()
+    if step == 1:
+        render_tracking_setup_section()
+    elif step == 2:
+        render_analysis_section()
+    elif step == 3:
+        render_review_section()
+    else:
+        render_results_section()
+        st.divider()
+        render_missing_bols_report_section()
 
 
 if __name__ == "__main__":
