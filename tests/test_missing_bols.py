@@ -257,6 +257,14 @@ class SessionReclassificationTests(unittest.TestCase):
         self.assertEqual(list(result["Tracking Status"]), ["Solved", "Duplicate"])
         self.assertIn("sesión", result.at[1, "Duplicate Reason"])
         self.assertTrue(result.at[1, "_Match Fingerprint"])
+        english = reclassify_session(
+            [{"source_file": "pdf", "pdf_text": ""}],
+            {"pdf": frame},
+            log,
+            language="en",
+        )["pdf"]
+        self.assertIn("session", english.at[1, "Duplicate Reason"])
+        self.assertNotIn("sesión", english.at[1, "Duplicate Reason"])
         result.at[0, "Commodity"] = "CLEAN LUBEOIL"
         rerun = reclassify_session(
             [{"source_file": "pdf", "pdf_text": ""}], {"pdf": result}, log
@@ -485,6 +493,10 @@ class AugmentWithStillMissingTests(unittest.TestCase):
         self.assertEqual(len(augmented), 2)
         still_missing = augmented[augmented["Tracking Status"] == "Still Missing"]
         self.assertEqual(list(still_missing["Entry #"]), ["101"])
+        self.assertIn("Aún no", str(still_missing.iloc[0]["Notes"]))
+        english = augment_with_still_missing(results, log, language="en")
+        still_en = english[english["Tracking Status"] == "Still Missing"]
+        self.assertIn("No BOL has been found", str(still_en.iloc[0]["Notes"]))
         solved = augmented[augmented["Tracking Status"] == "Solved"]
         self.assertEqual(list(solved["Entry #"]), ["100"])
 

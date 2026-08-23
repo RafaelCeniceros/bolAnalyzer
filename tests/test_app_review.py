@@ -232,12 +232,9 @@ class ReviewAppTests(unittest.TestCase):
             for button in app.button
             if button.label == "Terminar revisión de archivos"
         ).click().run()
-        next(
-            button
-            for button in app.button
-            if button.label == "Generar reporte final"
-        ).click().run()
 
+        self.assertEqual(app.session_state.ui_step, 4)
+        self.assertTrue(app.session_state.review_complete)
         self.assertEqual(
             app.session_state.results.at[0, "Tracking Status"], "Invalid"
         )
