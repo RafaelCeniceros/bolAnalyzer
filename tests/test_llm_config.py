@@ -36,6 +36,28 @@ class LLMConfigTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.keyring.delete_password.assert_called_once()
 
+    def test_load_falls_back_to_secrets_when_keyring_empty(self):
+        self.keyring.get_password.return_value = None
+        secrets = {
+            "llm": {
+                "provider": "gpt",
+                "model": "gpt-test",
+                "api_key": "from-secrets",
+            }
+        }
+        with patch("src.llm_config._keyring", return_value=self.keyring):
+            loaded = load_llm_config(self.path, secrets=secrets)
+        self.assertEqual(loaded.api_key, "from-secrets")
+        self.assertEqual(loaded.provider, "gpt")
+        self.assertEqual(loaded.model, "gpt-test")
+
+    def test_save_raises_clear_error_when_keyring_unavailable(self):
+        self.keyring.set_password.side_effect = RuntimeError("no backend")
+        with patch("src.llm_config._keyring", return_value=self.keyring):
+            with self.assertRaises(RuntimeError) as ctx:
+                save_llm_config("claude", "claude-test", "secret", self.path)
+        self.assertIn("Streamlit Cloud", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

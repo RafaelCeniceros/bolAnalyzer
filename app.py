@@ -105,7 +105,7 @@ TEXT = {
     "es": {
         "session": "Sesión LLM", "provider": "Proveedor", "model": "Modelo",
         "default": "Por defecto: {model}", "token": "API token",
-        "token_help": "Puedes guardarla de forma segura en macOS Keychain.",
+        "token_help": "Local: se puede guardar en macOS Keychain. Streamlit Cloud: usa Secrets ([llm] api_key).",
         "token_ok": "Token configurado.",
         "token_missing": "Ingresa un API token para analizar PDFs.",
         "llm_save": "Guardar / actualizar configuración",
@@ -113,6 +113,7 @@ TEXT = {
         "llm_saved": "Configuración guardada; la API key está en macOS Keychain.",
         "llm_cleared": "Configuración LLM guardada eliminada.",
         "llm_save_error": "No se pudo guardar la configuración: {error}",
+        "llm_secrets_hint": "En Streamlit Cloud el keychain no está disponible. Configura Secrets con [llm] api_key (y opcionalmente provider/model).",
         "cache_note": "La caché del catálogo solo cambia cuando lo confirmas en el paso 1.",
         "step_1": "1. Tracking Log",
         "step_2": "2. BOLs",
@@ -305,7 +306,7 @@ TEXT = {
     "en": {
         "session": "LLM Session", "provider": "Provider", "model": "Model",
         "default": "Default: {model}", "token": "API token",
-        "token_help": "You can store it securely in macOS Keychain.",
+        "token_help": "Local: can be stored in macOS Keychain. Streamlit Cloud: use Secrets ([llm] api_key).",
         "token_ok": "Token configured.",
         "token_missing": "Enter an API token to analyze PDFs.",
         "llm_save": "Save / update configuration",
@@ -313,6 +314,7 @@ TEXT = {
         "llm_saved": "Configuration saved; the API key is in macOS Keychain.",
         "llm_cleared": "Saved LLM configuration cleared.",
         "llm_save_error": "Could not save configuration: {error}",
+        "llm_secrets_hint": "On Streamlit Cloud the OS keychain is unavailable. Set Secrets with [llm] api_key (and optionally provider/model).",
         "cache_note": "The catalog cache changes only when you confirm it in step 1.",
         "step_1": "1. Tracking Log",
         "step_2": "2. BOLs",
@@ -649,11 +651,29 @@ def _format_bytes(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
+def _streamlit_secrets_mapping() -> dict[str, object] | None:
+    """Best-effort copy of st.secrets (missing file is fine locally)."""
+    try:
+        llm = st.secrets.get("llm", None)
+    except Exception:  # noqa: BLE001
+        return None
+    if llm is None:
+        return {}
+    try:
+        return {"llm": dict(llm)}
+    except Exception:  # noqa: BLE001
+        return {"llm": llm}
+
+
 def init_state() -> None:
     needs_saved_llm = any(
         key not in st.session_state for key in ("api_key", "provider", "model")
     )
-    saved_llm = load_llm_config() if needs_saved_llm else None
+    saved_llm = (
+        load_llm_config(secrets=_streamlit_secrets_mapping())
+        if needs_saved_llm
+        else None
+    )
     if "language" not in st.session_state:
         st.session_state.language = "es"
     if "api_key" not in st.session_state:
@@ -969,6 +989,7 @@ def render_sidebar() -> None:
             st.success(t("token_ok"))
         else:
             st.warning(t("token_missing"))
+            st.caption(t("llm_secrets_hint"))
 
         save_col, clear_col = st.columns(2)
         with save_col:
@@ -982,6 +1003,7 @@ def render_sidebar() -> None:
                     st.success(t("llm_saved"))
                 except Exception as exc:  # noqa: BLE001
                     st.error(t("llm_save_error", error=exc))
+                    st.caption(t("llm_secrets_hint"))
         with clear_col:
             if st.button(t("llm_clear"), use_container_width=True):
                 clear_llm_config()

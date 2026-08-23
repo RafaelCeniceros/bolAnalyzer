@@ -100,6 +100,24 @@ texto plano. Usa **Cerrar sesión de OneDrive** para retirar la cuenta del cache
 Desde cada selector puedes cambiar el origen entre archivo local y OneDrive,
 navegar carpetas y elegir catálogos, Missing BOLs o PDFs.
 
+## Streamlit Cloud
+
+Local Keychain and Homebrew Tesseract are **not** available on Streamlit Community Cloud.
+
+1. **API key:** In the app → *Manage app* → *Settings* → *Secrets*, paste:
+
+   ```toml
+   [llm]
+   provider = "claude"
+   model = "claude-sonnet-4-20250514"
+   api_key = "YOUR-API-KEY"
+   ```
+
+   The sidebar **Save** button will not persist the key on Cloud; Secrets are the source of truth.
+   See `.streamlit/secrets.toml.example`.
+
+2. **OCR:** This repo includes `packages.txt` with `tesseract-ocr` so Cloud installs the system binary on deploy. Redeploy after pulling that file. Python deps remain in `requirements.txt` (`pymupdf`, `pytesseract`, `Pillow`).
+
 ---
 
 ## English quick start
