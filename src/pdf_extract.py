@@ -37,7 +37,13 @@ class PdfExtraction:
 
 
 def ocr_dependencies_available() -> bool:
-    return fitz is not None and pytesseract is not None
+    if fitz is None or pytesseract is None or Image is None:
+        return False
+    try:
+        version = pytesseract.get_tesseract_version()
+    except Exception:  # noqa: BLE001 - binary missing or not on PATH
+        return False
+    return bool(version)
 
 
 def _read_bytes(source: str | BinaryIO) -> bytes:
