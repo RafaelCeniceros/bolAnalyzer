@@ -76,11 +76,11 @@ st.set_page_config(page_title="BOL PDF Analyzer", page_icon="📄", layout="wide
 VALIDATION_TAGS = ["needs", "ok"]
 
 STATUS_BADGE = {
-    STATUS_SOLVED: "✓ Solved",
-    STATUS_NEW: "● New",
-    STATUS_DUPLICATE: "! Duplicate",
-    STATUS_INVALID: "✕ Invalid",
-    STATUS_STILL_MISSING: "! Still Missing",
+    STATUS_SOLVED: "🟢 Solved",
+    STATUS_NEW: "🟡 New",
+    STATUS_DUPLICATE: "🔴 Duplicate",
+    STATUS_INVALID: "⚫ Invalid",
+    STATUS_STILL_MISSING: "⚪ Still Missing",
 }
 
 REVIEW_EDIT_COLUMNS = [
