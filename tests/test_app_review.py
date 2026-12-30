@@ -268,6 +268,33 @@ class ReviewAppTests(unittest.TestCase):
             [option for widget in app.multiselect for option in widget.options],
         )
 
+    def test_final_report_offers_coa_rename_section(self):
+        app = self._app([_row("Solved")])
+        app.session_state.results = pd.DataFrame(
+            [_row("Solved")], columns=RESULT_COLUMNS
+        )
+        app.session_state.review_complete = True
+        app.session_state.ui_step = 4
+        app.run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertIn(
+            "**Renombrar COA / COQ individuales**",
+            [block.value for block in app.markdown],
+        )
+
+
+class RenamedFilenameTests(unittest.TestCase):
+    def test_coa_suffix(self):
+        import app as app_module
+
+        self.assertEqual(
+            app_module._renamed_pdf_filename(["1042"], "COA"), "1042 COA.pdf"
+        )
+        self.assertEqual(
+            app_module._renamed_pdf_filename(["1042"], "BOL COA"),
+            "1042 BOL COA.pdf",
+        )
+
 
 class WizardAppTests(unittest.TestCase):
     def test_tracking_log_is_required_before_bol_step(self):
