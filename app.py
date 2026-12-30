@@ -310,6 +310,13 @@ TEXT = {
         "tsv_manual": "TSV para copiar manualmente",
         "intro": "Completa cada paso: Tracking Log, análisis de BOLs, revisión y resultados.",
         "stepper_toggle": "Pasos del flujo",
+        "stepper_progress": "Paso {current} de {total}",
+        "header_tracking_ready": "Tracking Log cargado",
+        "header_tracking_missing": "Sin Tracking Log",
+        "header_catalog": "{count} combinaciones",
+        "header_token_missing": "{provider} sin token",
+        "sidebar_language": "Idioma",
+        "sidebar_saved_config": "Configuración guardada",
         "coa_title": "Renombrar COA / COQ individuales",
         "coa_help": "Sube los COA/COQ que llegaron por separado. Se buscan el Railcar ID y número en el documento y se emparejan con los BOLs Solved o New; los duplicados no se ofrecen.",
         "coa_upload": "PDFs de COA / COQ",
@@ -528,6 +535,13 @@ TEXT = {
         "tsv_manual": "TSV for manual copy",
         "intro": "Complete each step: Tracking Log, BOL analysis, review, and results.",
         "stepper_toggle": "Workflow steps",
+        "stepper_progress": "Step {current} of {total}",
+        "header_tracking_ready": "Tracking Log loaded",
+        "header_tracking_missing": "No Tracking Log",
+        "header_catalog": "{count} combinations",
+        "header_token_missing": "{provider} has no token",
+        "sidebar_language": "Language",
+        "sidebar_saved_config": "Saved configuration",
         "coa_title": "Rename standalone COA / COQ",
         "coa_help": "Upload COA/COQ files that arrived separately. The Railcar ID and number are read from each document and matched to Solved or New BOLs; duplicates are not offered.",
         "coa_upload": "COA / COQ PDFs",
@@ -555,116 +569,46 @@ def t(key: str, **values: object) -> str:
 
 
 def inject_ui_styles() -> None:
-    """Global visual system: coral accent, 8px cards, stepper."""
+    """Small CSS layer on top of the config.toml theme."""
     st.markdown(
         """
 <style>
-:root {
-  --accent-coral: #FF6B5A;
-  --accent-coral-soft: rgba(255, 107, 90, 0.18);
-  --card-bg: rgba(255, 255, 255, 0.03);
-  --radius: 8px;
-  --card-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+.block-container {
+  padding-top: 2.2rem;
+  max-width: 1500px;
+}
+.bol-header {
+  padding: 0.2rem 0 0.4rem;
+}
+.bol-header-title {
+  font-size: 1.85rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  background: linear-gradient(90deg, #FF6B5A 0%, #FFB199 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.bol-header-subtitle {
+  margin-top: 0.25rem;
+  font-size: 0.92rem;
+  opacity: 0.72;
 }
 div[data-testid="stVerticalBlockBorderWrapper"] {
-  border-radius: var(--radius) !important;
-  box-shadow: var(--card-shadow);
-  background: var(--card-bg);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
 }
-div.stButton > button[kind="primary"],
-div.stButton > button[data-testid="baseButton-primary"] {
-  background-color: var(--accent-coral) !important;
-  border-color: var(--accent-coral) !important;
-  color: #fff !important;
-  border-radius: var(--radius) !important;
+div[data-testid="stMetric"] {
+  background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.01));
 }
-div.stButton > button {
-  border-radius: var(--radius) !important;
-}
-div[data-testid="stFileUploader"] section {
-  border-radius: var(--radius) !important;
-  border-color: var(--accent-coral) !important;
-}
-.bol-stepper {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 0.25rem;
-  margin: 0.4rem 0 1.1rem 0;
-  padding: 0.35rem 0.25rem 0.6rem;
-}
-.bol-step {
-  flex: 1;
-  text-align: center;
-  position: relative;
-}
-.bol-step:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  top: 16px;
-  left: calc(50% + 18px);
-  width: calc(100% - 36px);
-  height: 2px;
-  background: #3a3f4b;
-  z-index: 0;
-}
-.bol-step.done:not(:last-child)::after,
-.bol-step.active:not(:last-child)::after {
-  background: var(--accent-coral);
-}
-.bol-node {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  margin: 0 auto 0.35rem;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+div[data-testid="stMetricValue"] {
   font-weight: 700;
-  font-size: 0.85rem;
-  position: relative;
-  z-index: 1;
-  border: 2px solid #5a6170;
-  background: #1b1f27;
-  color: #c7ccd6;
 }
-.bol-step.active .bol-node {
-  background: var(--accent-coral);
-  border-color: var(--accent-coral);
-  color: #fff;
-  box-shadow: 0 0 0 4px var(--accent-coral-soft);
-}
-.bol-step.done .bol-node {
-  background: var(--accent-coral);
-  border-color: var(--accent-coral);
-  color: #fff;
-}
-.bol-step.locked .bol-node {
-  opacity: 0.55;
-}
-.bol-step-label {
-  font-size: 0.78rem;
-  color: #aeb4c0;
-  line-height: 1.2;
-}
-.bol-step.active .bol-step-label {
-  color: #fff;
+div[data-testid="stExpander"] details summary p {
   font-weight: 600;
 }
-.bol-kpi-row [data-testid="stMetric"] {
-  background: var(--card-bg);
-  border: 1px solid rgba(255,255,255,0.08);
-  border-radius: var(--radius);
-  padding: 0.65rem 0.85rem;
-  box-shadow: var(--card-shadow);
-}
-.bol-alert-card {
-  border-radius: var(--radius);
-  padding: 0.85rem 1rem;
-  margin: 0.35rem 0;
-  background: rgba(255,255,255,0.04);
-  border: 1px solid rgba(255,255,255,0.08);
-  box-shadow: var(--card-shadow);
+div[data-testid="stFileUploader"] section {
+  border: 1.5px dashed rgba(255, 107, 90, 0.55);
 }
 div[data-testid="stImage"] img,
 div[data-testid="stImage"] > img {
@@ -675,14 +619,20 @@ div[data-testid="stImage"] > img {
   object-fit: contain !important;
 }
 div[data-testid="stImage"] {
-  background: #2a2f3a;
-  border-radius: var(--radius);
+  background: #1C2230;
+  border-radius: 0.6rem;
   padding: 0.35rem;
 }
-
+</style>
         """,
         unsafe_allow_html=True,
     )
+
+
+def render_section_header(icon: str, title: str, caption: str = "") -> None:
+    st.subheader(f"{icon} {title}", anchor=False)
+    if caption:
+        st.caption(caption)
 
 
 def _format_bytes(size: int) -> str:
@@ -998,7 +948,7 @@ def render_sidebar() -> None:
                 st.session_state.results_version += 1
         else:
             st.session_state.language = new_language
-        st.header(t("session"))
+        st.markdown(f"### :material/smart_toy: {t('session')}")
         provider_label = st.selectbox(
             t("provider"),
             options=["Claude", "GPT"],
@@ -1028,40 +978,46 @@ def render_sidebar() -> None:
         st.session_state.api_key = api_key
 
         if st.session_state.api_key:
-            st.success(t("token_ok"))
+            st.badge(t("token_ok"), icon=":material/check_circle:", color="green")
         else:
-            st.warning(t("token_missing"))
+            st.badge(t("token_missing"), icon=":material/warning:", color="orange")
             st.caption(t("llm_secrets_hint"))
 
-        save_col, clear_col = st.columns(2)
-        with save_col:
-            if st.button(t("llm_save"), use_container_width=True):
-                try:
-                    save_llm_config(
-                        st.session_state.provider,
-                        st.session_state.model,
-                        st.session_state.api_key,
-                    )
-                    st.success(t("llm_saved"))
-                except Exception as exc:  # noqa: BLE001
-                    st.error(t("llm_save_error", error=exc))
-                    st.caption(t("llm_secrets_hint"))
-        with clear_col:
-            if st.button(t("llm_clear"), use_container_width=True):
-                clear_llm_config()
-                st.session_state.api_key = ""
-                st.session_state.provider = "claude"
-                st.session_state.model = DEFAULT_MODELS["claude"]
-                st.success(t("llm_cleared"))
-                st.rerun()
+        if st.button(
+            t("llm_save"),
+            icon=":material/save:",
+            type="primary",
+            use_container_width=True,
+        ):
+            try:
+                save_llm_config(
+                    st.session_state.provider,
+                    st.session_state.model,
+                    st.session_state.api_key,
+                )
+                st.toast(t("llm_saved"), icon=":material/check_circle:")
+            except Exception as exc:  # noqa: BLE001
+                st.error(t("llm_save_error", error=exc))
+                st.caption(t("llm_secrets_hint"))
+        if st.button(
+            t("llm_clear"),
+            icon=":material/delete:",
+            type="tertiary",
+            use_container_width=True,
+        ):
+            clear_llm_config()
+            st.session_state.api_key = ""
+            st.session_state.provider = "claude"
+            st.session_state.model = DEFAULT_MODELS["claude"]
+            st.toast(t("llm_cleared"), icon=":material/delete:")
+            st.rerun()
 
         st.divider()
         st.caption(t("cache_note"))
 
 
 def render_tracking_setup_section() -> None:
-    st.subheader(t("setup_title"))
-    st.caption(t("setup_help"))
+    render_section_header(":material/table_view:", t("setup_title"), t("setup_help"))
 
     left, right = st.columns([1.35, 1], gap="large")
 
@@ -1127,20 +1083,21 @@ def render_tracking_setup_section() -> None:
         else:
             if loaded_now:
                 st.success(t("tracking_ready"))
-            st.markdown('<div class="bol-kpi-row">', unsafe_allow_html=True)
             k1, k2, k3, k4 = st.columns(4)
             with k1:
-                st.metric(t("kpi_total_rows"), len(tracking_log.reference))
+                st.metric(t("kpi_total_rows"), len(tracking_log.reference), border=True)
             with k2:
-                st.metric(t("kpi_missing"), len(tracking_log.missing))
+                st.metric(t("kpi_missing"), len(tracking_log.missing), border=True)
             with k3:
-                st.metric(t("kpi_next_entry"), int(tracking_log.max_entry) + 1)
+                st.metric(
+                    t("kpi_next_entry"), int(tracking_log.max_entry) + 1, border=True
+                )
             with k4:
                 st.metric(
                     t("kpi_catalog"),
                     len(catalog) if catalog is not None else 0,
+                    border=True,
                 )
-            st.markdown("</div>", unsafe_allow_html=True)
             if catalog is not None and not catalog.empty:
                 st.success(t("catalog_ready_banner"))
 
@@ -1150,7 +1107,9 @@ def render_tracking_setup_section() -> None:
         with st.container(border=True):
             st.markdown(f"**{t('catalog_preview')}**")
             if catalog is not None and not catalog.empty:
-                st.dataframe(catalog, use_container_width=True, height=280)
+                st.dataframe(
+                    catalog, use_container_width=True, height=280, hide_index=True
+                )
                 if st.button(
                     t("catalog_replace_cache"),
                     type="primary",
@@ -1190,6 +1149,7 @@ def render_tracking_setup_section() -> None:
         if st.button(
             t("continue_bols"),
             type="primary",
+            icon=":material/arrow_forward:",
             disabled=catalog is None or catalog.empty,
             key="continue_to_bols",
             use_container_width=True,
@@ -1325,7 +1285,7 @@ def advance_after_validated() -> None:
 
 
 def render_analysis_section() -> None:
-    st.subheader(t("analysis_title"))
+    render_section_header(":material/upload_file:", t("analysis_title"))
     catalog = st.session_state.catalog
     tracking_log = st.session_state.tracking_log
     api_ready = bool(st.session_state.api_key)
@@ -1343,7 +1303,7 @@ def render_analysis_section() -> None:
         st.warning(t("missing_config", items=", ".join(missing)))
 
     pdf_files: list = []
-    main_col, summary_col = st.columns([5, 1.15], gap="large")
+    main_col, summary_col = st.columns([3, 1], gap="large")
     with main_col:
         with st.container(border=True):
             uploaded = st.file_uploader(
@@ -1360,7 +1320,10 @@ def render_analysis_section() -> None:
                         size = len(pdf.getvalue())
                     except Exception:  # noqa: BLE001
                         size = 0
-                    st.write(f"📄 {pdf.name} · {_format_bytes(size)}")
+                    st.markdown(
+                        f":material/picture_as_pdf: **{pdf.name}** "
+                        f":gray[· {_format_bytes(size)}]"
+                    )
 
     with summary_col:
         with st.container(border=True):
@@ -1371,7 +1334,7 @@ def render_analysis_section() -> None:
                     total_size += len(pdf.getvalue())
                 except Exception:  # noqa: BLE001
                     pass
-            st.metric(t("upload_summary_count"), len(pdf_files))
+            st.metric(t("upload_summary_count"), len(pdf_files), border=True)
             st.caption(f"{t('upload_summary_size')}: {_format_bytes(total_size)}")
 
     spacer, action = st.columns([3, 1])
@@ -1379,6 +1342,7 @@ def render_analysis_section() -> None:
         if st.button(
             t("analyze"),
             type="primary",
+            icon=":material/play_arrow:",
             disabled=not (
                 api_ready and catalog_ready and tracking_ready and bool(pdf_files)
             ),
@@ -1732,7 +1696,7 @@ def render_guided_validation(source_file: str, edited: pd.DataFrame) -> pd.DataF
 
 
 def render_review_section() -> None:
-    st.subheader(t("review_title"))
+    render_section_header(":material/fact_check:", t("review_title"))
     queue = st.session_state.review_queue
     if not queue:
         st.caption(t("review_empty"))
@@ -2271,7 +2235,7 @@ def render_missing_bols_report_section() -> None:
                 total=len(tracking_log.reference),
             )
         )
-        st.dataframe(_preview_safe(report), use_container_width=True)
+        st.dataframe(_preview_safe(report), use_container_width=True, hide_index=True)
 
         xlsx_bytes = missing_report_to_excel_bytes(report)
         c1, c2 = st.columns(2)
@@ -2316,7 +2280,7 @@ def render_missing_bols_report_section() -> None:
 
 
 def render_results_section() -> None:
-    st.subheader(t("results_title"))
+    render_section_header(":material/insights:", t("results_title"))
     if st.session_state.review_queue and not st.session_state.review_complete:
         st.caption(t("results_waiting_review"))
         return
@@ -2339,6 +2303,16 @@ def render_results_section() -> None:
             else:
                 results[column] = ""
     st.session_state.results = results
+
+    status_counts = results["Tracking Status"].astype(str).str.strip().value_counts()
+    kpi_columns = st.columns(len(STATUS_TAGS))
+    for column, tag in zip(kpi_columns, STATUS_TAGS):
+        light = STATUS_BADGE.get(tag, tag).split(" ", 1)[0]
+        label = t("tag_" + tag.casefold().replace(" ", "_"))
+        with column:
+            st.metric(
+                f"{light} {label}", int(status_counts.get(tag, 0)), border=True
+            )
 
     with st.container(border=True):
         order_mode = st.radio(
@@ -2663,55 +2637,80 @@ def render_stepper() -> int:
     st.session_state.ui_step = current
 
     with st.expander(t("stepper_toggle"), expanded=True):
-        nodes_html: list[str] = []
-        for step in range(1, 5):
-            if step < current and step <= max_step:
-                state = "done"
-                mark = "✓"
-            elif step == current:
-                state = "active"
-                mark = str(step)
-            elif step > max_step:
-                state = "locked"
-                mark = str(step)
-            else:
-                state = ""
-                mark = str(step)
-            label = t(f"step_{step}")
-            nodes_html.append(
-                f'<div class="bol-step {state}">'
-                f'<div class="bol-node">{mark}</div>'
-                f'<div class="bol-step-label">{label}</div>'
-                f"</div>"
-            )
-        st.markdown(
-            f'<div class="bol-stepper">{"".join(nodes_html)}</div>',
-            unsafe_allow_html=True,
+        st.progress(
+            (current - 1) / 3,
+            text=t("stepper_progress", current=current, total=4),
         )
-
-        st.markdown('<div class="bol-step-nav">', unsafe_allow_html=True)
-        columns = st.columns(4)
+        columns = st.columns(4, gap="small")
         for step, column in enumerate(columns, start=1):
+            if step > max_step:
+                icon = ":material/lock:"
+            elif step < current:
+                icon = ":material/check_circle:"
+            else:
+                icon = None
             with column:
                 if st.button(
                     t(f"step_{step}"),
                     key=f"wizard_step_{step}",
                     type="primary" if step == current else "secondary",
                     disabled=step > max_step,
+                    icon=icon,
                     use_container_width=True,
                 ):
                     st.session_state.ui_step = step
                     st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
     return current
+
+
+def render_header() -> None:
+    title_col, status_col = st.columns([3, 2], vertical_alignment="center")
+    with title_col:
+        st.markdown(
+            '<div class="bol-header">'
+            '<div class="bol-header-title">BOL PDF Analyzer</div>'
+            f'<div class="bol-header-subtitle">{t("intro")}</div>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    with status_col:
+        tracking_log = st.session_state.tracking_log
+        catalog = st.session_state.catalog
+        catalog_count = 0 if catalog is None else len(catalog)
+        with st.container(horizontal=True, horizontal_alignment="right", gap="small"):
+            if tracking_log is not None:
+                st.badge(
+                    t("header_tracking_ready"),
+                    icon=":material/task_alt:",
+                    color="green",
+                )
+            else:
+                st.badge(
+                    t("header_tracking_missing"),
+                    icon=":material/upload_file:",
+                    color="gray",
+                )
+            st.badge(
+                t("header_catalog", count=catalog_count),
+                icon=":material/category:",
+                color="blue" if catalog_count else "gray",
+            )
+            provider = "Claude" if st.session_state.provider == "claude" else "GPT"
+            if st.session_state.api_key:
+                st.badge(provider, icon=":material/key:", color="green")
+            else:
+                st.badge(
+                    t("header_token_missing", provider=provider),
+                    icon=":material/key_off:",
+                    color="orange",
+                )
 
 
 def main() -> None:
     init_state()
     inject_ui_styles()
-    st.title("BOL PDF Analyzer")
     render_sidebar()
-    st.write(t("intro"))
+    render_header()
     step = render_stepper()
     if step == 1:
         render_tracking_setup_section()
