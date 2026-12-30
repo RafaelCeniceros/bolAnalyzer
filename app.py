@@ -6,6 +6,7 @@ import json
 import io
 import re
 import sys
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +48,13 @@ from src.catalog import (
     suppliers_in_catalog,
     commodities_for_supplier,
     shippers_for_supplier_commodity,
+)
+from src.coa_matching import (
+    AMBIGUOUS,
+    MATCHED,
+    eligible_targets,
+    match_coa,
+    unique_zip_names,
 )
 from src.llm_client import DEFAULT_MODELS, LLMClient
 from src.llm_config import clear_llm_config, load_llm_config, save_llm_config
@@ -302,6 +310,23 @@ TEXT = {
         "tsv_manual": "TSV para copiar manualmente",
         "intro": "Completa cada paso: Tracking Log, análisis de BOLs, revisión y resultados.",
         "stepper_toggle": "Pasos del flujo",
+        "coa_title": "Renombrar COA / COQ individuales",
+        "coa_help": "Sube los COA/COQ que llegaron por separado. Se buscan el Railcar ID y número en el documento y se emparejan con los BOLs Solved o New; los duplicados no se ofrecen.",
+        "coa_upload": "PDFs de COA / COQ",
+        "coa_no_targets": "No hay BOLs Solved o New con Entry # para asignar COAs.",
+        "coa_detected": "Railcar detectado: {railcars}",
+        "coa_detected_none": "No se detectó ningún Railcar ID/número en el documento.",
+        "coa_status_matched": "Coincidencia automática con Entry # {entry}.",
+        "coa_status_ambiguous": "Varias coincidencias posibles; elige el Entry #.",
+        "coa_status_unmatched": "Sin coincidencia con BOLs Solved/New; elige el Entry # manualmente u omítelo.",
+        "coa_entry": "Entry # destino",
+        "coa_skip": "Omitir",
+        "coa_target_name": "Nuevo nombre: `{name}`",
+        "coa_download": "Descargar",
+        "coa_download_zip": "Descargar todos (ZIP)",
+        "coa_summary": "{assigned} de {total} archivos asignados.",
+        "coa_skipped_warning": "{count} archivo(s) omitidos no se incluirán en el ZIP.",
+        "coa_read_error": "No se pudo leer `{name}`: {error}",
     },
     "en": {
         "session": "LLM Session", "provider": "Provider", "model": "Model",
@@ -503,6 +528,23 @@ TEXT = {
         "tsv_manual": "TSV for manual copy",
         "intro": "Complete each step: Tracking Log, BOL analysis, review, and results.",
         "stepper_toggle": "Workflow steps",
+        "coa_title": "Rename standalone COA / COQ",
+        "coa_help": "Upload COA/COQ files that arrived separately. The Railcar ID and number are read from each document and matched to Solved or New BOLs; duplicates are not offered.",
+        "coa_upload": "COA / COQ PDFs",
+        "coa_no_targets": "There are no Solved or New BOLs with an Entry # to assign COAs to.",
+        "coa_detected": "Detected railcar: {railcars}",
+        "coa_detected_none": "No Railcar ID/number was detected in the document.",
+        "coa_status_matched": "Automatically matched to Entry # {entry}.",
+        "coa_status_ambiguous": "Several possible matches; choose the Entry #.",
+        "coa_status_unmatched": "No match with Solved/New BOLs; choose the Entry # manually or skip it.",
+        "coa_entry": "Target Entry #",
+        "coa_skip": "Skip",
+        "coa_target_name": "New name: `{name}`",
+        "coa_download": "Download",
+        "coa_download_zip": "Download all (ZIP)",
+        "coa_summary": "{assigned} of {total} files assigned.",
+        "coa_skipped_warning": "{count} skipped file(s) will not be included in the ZIP.",
+        "coa_read_error": "Could not read `{name}`: {error}",
     },
 }
 
@@ -813,7 +855,7 @@ def _status_badge_column(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _renamed_pdf_filename(entries: str | list[str], suffix: str) -> str:
-    """Build `{Entry#} BOL.pdf` or `{Entry#}, {Entry#} BOL COA.pdf`."""
+    """Build `{Entry#} BOL.pdf`, `{Entry#} COA.pdf` or `{Entry#}, {Entry#} BOL COA.pdf`."""
     if isinstance(entries, str):
         parts = [p.strip() for p in entries.split(",") if p.strip()]
     else:
@@ -824,7 +866,7 @@ def _renamed_pdf_filename(entries: str | list[str], suffix: str) -> str:
         cleaned = re.sub(r"[^\w.\-]+", "", part) or part
         safe_parts.append(cleaned)
     entry_label = ", ".join(safe_parts) if safe_parts else "Entry"
-    safe_suffix = "BOL COA" if suffix == "BOL COA" else "BOL"
+    safe_suffix = suffix if suffix in ("BOL COA", "COA") else "BOL"
     return f"{entry_label} {safe_suffix}.pdf"
 
 
@@ -2100,6 +2142,119 @@ def render_review_section() -> None:
 
 
 
+def _coa_document_text(name: str, data: bytes) -> str:
+    cache = st.session_state.setdefault("coa_text_cache", {})
+    cache_key = f"{name}:{len(data)}"
+    if cache_key not in cache:
+        cache[cache_key] = extract_pdf_text(io.BytesIO(data)).text
+    return cache[cache_key]
+
+
+def render_coa_rename_section() -> None:
+    if not st.session_state.review_complete:
+        return
+    targets = eligible_targets(st.session_state.results)
+    with st.container(border=True):
+        st.markdown(f"**{t('coa_title')}**")
+        st.caption(t("coa_help"))
+        if not targets:
+            st.info(t("coa_no_targets"))
+            return
+
+        uploaded = list(
+            st.file_uploader(
+                t("coa_upload"),
+                type=["pdf"],
+                accept_multiple_files=True,
+                key="coa_uploader",
+            )
+            or []
+        )
+        if not uploaded:
+            return
+
+        skip = -1
+        options = [skip] + list(range(len(targets)))
+        assigned: list[tuple[str, bytes]] = []
+        skipped = 0
+        for position, pdf in enumerate(uploaded):
+            data = pdf.getvalue()
+            file_key = f"{pdf.name}:{len(data)}:{position}"
+            st.markdown(f"📄 **{pdf.name}**")
+            try:
+                text = _coa_document_text(pdf.name, data)
+            except Exception as exc:  # noqa: BLE001
+                st.error(t("coa_read_error", name=pdf.name, error=exc))
+                text = ""
+
+            result = match_coa(text, targets)
+            shown_railcars = (
+                list(
+                    dict.fromkeys(
+                        f"{target.railcar_id} {target.railcar_number}"
+                        for target in result.targets
+                    )
+                )
+                if result.targets
+                else [f"{i} {n}" for i, n in result.railcars]
+            )
+            if shown_railcars:
+                st.caption(t("coa_detected", railcars=", ".join(shown_railcars)))
+            else:
+                st.caption(t("coa_detected_none"))
+
+            default_index = 0
+            if result.status == MATCHED:
+                default_index = options.index(targets.index(result.targets[0]))
+                st.success(t("coa_status_matched", entry=result.targets[0].entry))
+            elif result.status == AMBIGUOUS:
+                default_index = options.index(targets.index(result.targets[0]))
+                st.warning(t("coa_status_ambiguous"))
+            else:
+                st.warning(t("coa_status_unmatched"))
+
+            choice = st.selectbox(
+                t("coa_entry"),
+                options,
+                index=default_index,
+                format_func=lambda i: t("coa_skip") if i == skip else targets[i].label,
+                key=f"coa_entry_{file_key}",
+            )
+            if choice == skip:
+                skipped += 1
+                continue
+            renamed = _renamed_pdf_filename([targets[choice].entry], "COA")
+            st.caption(t("coa_target_name", name=renamed))
+            st.download_button(
+                t("coa_download"),
+                data=data,
+                file_name=renamed,
+                mime="application/pdf",
+                key=f"coa_download_{file_key}_{renamed}",
+            )
+            assigned.append((renamed, data))
+
+        st.divider()
+        st.caption(t("coa_summary", assigned=len(assigned), total=len(uploaded)))
+        if skipped:
+            st.warning(t("coa_skipped_warning", count=skipped))
+        if assigned:
+            buffer = io.BytesIO()
+            names = unique_zip_names([name for name, _ in assigned])
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name, (_, data) in zip(names, assigned):
+                    archive.writestr(name, data)
+            st.download_button(
+                t("coa_download_zip"),
+                data=buffer.getvalue(),
+                file_name="COAs.zip",
+                mime="application/zip",
+                type="primary",
+                use_container_width=True,
+                key="coa_download_zip",
+            )
+
+
 def render_missing_bols_report_section() -> None:
     tracking_log = st.session_state.tracking_log
     if tracking_log is None or tracking_log.missing_report.empty:
@@ -2566,6 +2721,7 @@ def main() -> None:
         render_review_section()
     else:
         render_results_section()
+        render_coa_rename_section()
         st.divider()
         render_missing_bols_report_section()
 
